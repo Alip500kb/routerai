@@ -149,6 +149,9 @@ import p158 from "./aws-quick.js";
 import p159 from "./jetbrains.js";
 import p160 from "./gptme.js";
 import p161 from "./kilo-free.js";
+// Keyless lane: no account row, no API key. See registry/blockrun.js + registry/deepai.js
+import p162 from "./blockrun.js";
+import p163 from "./deepai.js";
 
 export default [
   p0,
@@ -302,4 +305,6 @@ export default [
   p159,
   p160,
   p161,
+  p162,
+  p163,
 ];

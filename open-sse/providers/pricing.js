@@ -213,6 +213,12 @@ export const MODEL_PRICING = {
  * Keyed by provider alias (cc, cx, gc, gh, ...) or provider id (openai, anthropic, ...).
  */
 export const PROVIDER_PRICING = {
+  // Keyless lanes bill $0. "*" covers vendor-prefixed ids (nvidia/*, cohere/*)
+  // that the vendor-prefix strip would otherwise meter at a paid rate.
+  blockrun: { "*": { ...ZERO_PRICING } },
+  brn: { "*": { ...ZERO_PRICING } },
+  deepai: { "*": { ...ZERO_PRICING } },
+  dai: { "*": { ...ZERO_PRICING } },
   zcode: {
     "GLM-5.3-Flash": { ...ZERO_PRICING },
     "GLM-5.3": { ...ZERO_PRICING },

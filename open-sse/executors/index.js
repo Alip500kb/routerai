@@ -52,6 +52,8 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
       case "./jetbrains.js": return import("./jetbrains.js");
       case "./gptme.js": return import("./gptme.js");
       case "./kilo-free.js": return import("./kilo-free.js");
+      case "./blockrun.js": return import("./blockrun.js");
+      case "./deepai.js": return import("./deepai.js");
       default: throw new Error(`Unknown executor module: ${file}`);
     }
   },
@@ -79,6 +81,10 @@ const awsQuickEntry = loadLazy("./aws-quick.js", "AwsQuickExecutor", "aws-quick"
 const jetbrainsEntry = loadLazy("./jetbrains.js", "JetBrainsExecutor", "jetbrains");
 const gptmeEntry = loadLazy("./gptme.js", "GptMeExecutor", "gptme");
 const kiloFreeEntry = loadLazy("./kilo-free.js", "KiloFreeExecutor", "kilo-free");
+// Keyless lanes. blockrun hedges a hanging free-tier request across several
+// staggered upstream attempts; deepai mints its api-key per request.
+const blockrunEntry = loadLazy("./blockrun.js", "BlockRunExecutor", "blockrun");
+const deepaiEntry = loadLazy("./deepai.js", "DeepAIExecutor", "deepai");
 
 const executorFactories = {
   antigravity: loadLazy("./antigravity.js", "AntigravityExecutor", "antigravity"),
@@ -145,6 +151,10 @@ const executorFactories = {
   gptme: gptmeEntry,
   gm: gptmeEntry,
   "kilo-free": kiloFreeEntry,
+  blockrun: blockrunEntry,
+  brn: blockrunEntry,
+  deepai: deepaiEntry,
+  dai: deepaiEntry,
   kf: kiloFreeEntry,
 };
 

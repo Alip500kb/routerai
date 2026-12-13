@@ -1,4 +1,5 @@
 import opencodeRegistry from "open-sse/providers/registry/opencode.js";
+import blockrunRegistry from "open-sse/providers/registry/blockrun.js";
 import { normalizeNousFreeModels } from "open-sse/services/nous.js";
 
 // Free OpenCode models that don't use the "-free" id suffix. big-pickle answers
@@ -41,6 +42,11 @@ export function isFreeOpencodeModel(m) {
 // Built-in fallback suggestions per filter type, used when the live upstream
 // catalogue is unreachable. Single-sourced from the provider registry.
 export const FALLBACK_SUGGESTIONS = {
+  // BlockRun: the registry seed is already the free tier, so it doubles as the
+  // offline fallback when /v1/models is unreachable.
+  "blockrun-free": (blockrunRegistry.models || [])
+    .filter((m) => typeof m?.id === "string" && m.id)
+    .map((m) => ({ id: m.id, name: m.name || m.id, isFree: true, contextLength: m.contextLength })),
   "freepi": [
     { id: "particle", name: "Particle-1", isFree: true },
     { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", isFree: true },
@@ -65,6 +71,21 @@ export const FALLBACK_SUGGESTIONS = {
 export const onlyFree = (list) => (Array.isArray(list) ? list.filter((m) => m?.isFree === true) : []);
 
 export const FILTERS = {
+  // BlockRun catalogue: { data: [{ id, name, context_window, billing_mode,
+  // available }] }. Only "free" ids answer without a key; a paid id returns HTTP
+  // 402 with an x402 challenge and must never be offered as a free option.
+  "blockrun-free": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
+      .filter((m) => m.billing_mode === undefined || m.billing_mode === "free")
+      .map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        isFree: true,
+        contextLength: Number.isFinite(m.context_window) ? m.context_window : undefined,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+
   "openrouter-free": (models) =>
     (Array.isArray(models) ? models : [])
       .map((m) => {

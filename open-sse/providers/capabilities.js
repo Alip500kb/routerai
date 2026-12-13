@@ -217,7 +217,40 @@ const DEVIN_CLI_GPT_CAPS = { vision: true, reasoning: true, search: true, thinki
 /**
  * Provider-specific capability overrides. Keyed by provider alias/id.
  */
+// BlockRun capability table, declared before PROVIDER_CAPABILITIES so both the
+// provider id and its alias key (brn) point at one object.
+const BLOCKRUN_CAPABILITIES = {
+  "nvidia/nemotron-3.5-lightning": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 1000000, maxOutput: 16384 },
+  "nvidia/nemotron-3-ultra-550b": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 1000000, maxOutput: 16384 },
+  "nvidia/minimax-m3.1-flash": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 1048576, maxOutput: 16384 },
+  "nvidia/nemotron-3.5-bolt": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 131072, maxOutput: 16384 },
+  "nvidia/nemotron-3-super-120b": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 131072, maxOutput: 16384 },
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 256000, maxOutput: 16384 },
+  "nvidia/muse-glimmer-30b": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 131072, maxOutput: 16384 },
+  "poolside/laguna-xs-2.1": { reasoning: false, vision: false, contextWindow: 131072, maxOutput: 16384 },
+  "cohere/north-mini-code": { reasoning: false, vision: false, contextWindow: 256000, maxOutput: 16384 },
+};
+
+const DEEPAI_CAPABILITIES = Object.fromEntries(
+  [
+    "deepseek-v4.1-flash", "claude-haiku-5-5", "gpt-6-luna", "qwen3.8-flash",
+    "glm-5.3-flash", "tencent-hy3", "gemma-4", "gpt-oss-120b",
+    "llama-3.3-70b-instruct", "llama-3.1-8b-instant", "standard",
+  ].map((id) => [id, { vision: false, search: false, reasoning: false, tools: true }])
+);
+
 export const PROVIDER_CAPABILITIES = {
+  // DeepAI's chat endpoint is text-only form-encoded prose: no vision, no
+  // grounding/search, no reasoning channel. Tool calling is real (bridged by the
+  // executor), so tools stays true.
+  deepai: DEEPAI_CAPABILITIES,
+  dai: DEEPAI_CAPABILITIES,
+  // BlockRun serves a mixed vendor catalogue on one keyless endpoint. The
+  // canonical lookup strips the vendor prefix, so the generic *nemotron* pattern
+  // would win with the wrong window; pin every id. /v1/models resolves with the
+  // ALIAS, so brn needs its own key.
+  blockrun: BLOCKRUN_CAPABILITIES,
+  brn: BLOCKRUN_CAPABILITIES,
   // NVIDIA NIM is OpenAI-compatible → rejects MiniMax/GLM native `thinking` field.
   // Force openai reasoning_effort format for its reasoning models. #issue
   "nvidia": {
