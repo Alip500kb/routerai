@@ -219,6 +219,10 @@ export const PROVIDER_PRICING = {
   brn: { "*": { ...ZERO_PRICING } },
   deepai: { "*": { ...ZERO_PRICING } },
   dai: { "*": { ...ZERO_PRICING } },
+  // GrexLabs keyless lane: only ":free" ids answer without a key and every one of
+  // them reports cost 0. "*" covers vendor-prefixed ids the same way blockrun does.
+  grexlabs: { "*": { ...ZERO_PRICING } },
+  grex: { "*": { ...ZERO_PRICING } },
   zcode: {
     "GLM-5.3-Flash": { ...ZERO_PRICING },
     "GLM-5.3": { ...ZERO_PRICING },

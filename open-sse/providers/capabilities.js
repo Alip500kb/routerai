@@ -239,6 +239,27 @@ const DEEPAI_CAPABILITIES = Object.fromEntries(
   ].map((id) => [id, { vision: false, search: false, reasoning: false, tools: true }])
 );
 
+// GrexLabs serves an OpenRouter-shaped multi-vendor catalogue (vendor/model:free)
+// on one keyless endpoint. Same trap as BlockRun: the canonical lookup strips the
+// vendor prefix, so vendor-name patterns would mis-hand context/reasoning.
+const GREXLABS_CAPABILITIES = {
+  "google/gemini-4-pro:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 2000000, maxOutput: 65536 },
+  "openai/gpt-5.5:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 1100000, maxOutput: 65536 },
+  "google/gemini-3.2-flash:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 1048576, maxOutput: 65536 },
+  "anthropic/claude-opus-5:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 1000000, maxOutput: 32000 },
+  "alibaba/qwen4-max:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 1000000, maxOutput: 32000 },
+  "meta/llama-4-maverick:free": { reasoning: false, vision: true, contextWindow: 1000000, maxOutput: 16384 },
+  "openai/gpt-5.6:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 400000, maxOutput: 65536 },
+  "moonshotai/kimi-k4:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 262144, maxOutput: 16384 },
+  "x_ai/grok-5:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 256000, maxOutput: 16384 },
+  "deepseek/deepseek-v4:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 200000, maxOutput: 16384 },
+  "openai/o3-pro:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 200000, maxOutput: 100000 },
+  "anthropic/claude-sonnet-5:free": { reasoning: true, thinkingFormat: "openai", vision: true, contextWindow: 200000, maxOutput: 32000 },
+  "zhipu/glm-5.3:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 200000, maxOutput: 32000 },
+  "deepseek/deepseek-r2:free": { reasoning: true, thinkingFormat: "openai", vision: false, contextWindow: 163840, maxOutput: 16384 },
+  "auto:free": { reasoning: false, vision: false, contextWindow: 131072, maxOutput: 16384 },
+};
+
 export const PROVIDER_CAPABILITIES = {
   // DeepAI's chat endpoint is text-only form-encoded prose: no vision, no
   // grounding/search, no reasoning channel. Tool calling is real (bridged by the
@@ -251,6 +272,10 @@ export const PROVIDER_CAPABILITIES = {
   // ALIAS, so brn needs its own key.
   blockrun: BLOCKRUN_CAPABILITIES,
   brn: BLOCKRUN_CAPABILITIES,
+  // Same alias trap as brn: /v1/models resolves capabilities with the alias, so
+  // "grex" needs its own key.
+  grexlabs: GREXLABS_CAPABILITIES,
+  grex: GREXLABS_CAPABILITIES,
   // NVIDIA NIM is OpenAI-compatible → rejects MiniMax/GLM native `thinking` field.
   // Force openai reasoning_effort format for its reasoning models. #issue
   "nvidia": {

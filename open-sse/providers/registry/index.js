@@ -152,6 +152,7 @@ import p161 from "./kilo-free.js";
 // Keyless lane: no account row, no API key. See registry/blockrun.js + registry/deepai.js
 import p162 from "./blockrun.js";
 import p163 from "./deepai.js";
+import p164 from "./grexlabs.js";
 
 export default [
   p0,
@@ -307,4 +308,5 @@ export default [
   p161,
   p162,
   p163,
+  p164,
 ];

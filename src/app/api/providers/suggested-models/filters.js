@@ -1,5 +1,6 @@
 import opencodeRegistry from "open-sse/providers/registry/opencode.js";
 import blockrunRegistry from "open-sse/providers/registry/blockrun.js";
+import grexlabsRegistry from "open-sse/providers/registry/grexlabs.js";
 import { normalizeNousFreeModels } from "open-sse/services/nous.js";
 
 // Free OpenCode models that don't use the "-free" id suffix. big-pickle answers
@@ -42,6 +43,11 @@ export function isFreeOpencodeModel(m) {
 // Built-in fallback suggestions per filter type, used when the live upstream
 // catalogue is unreachable. Single-sourced from the provider registry.
 export const FALLBACK_SUGGESTIONS = {
+  // GrexLabs: the registry seed is already the free tier, so it doubles as the
+  // offline fallback when /v1/models is unreachable.
+  "grexlabs-free": (grexlabsRegistry.models || [])
+    .filter((m) => typeof m?.id === "string" && m.id)
+    .map((m) => ({ id: m.id, name: m.name || m.id, isFree: true, contextLength: m.contextLength })),
   // BlockRun: the registry seed is already the free tier, so it doubles as the
   // offline fallback when /v1/models is unreachable.
   "blockrun-free": (blockrunRegistry.models || [])
@@ -71,6 +77,21 @@ export const FALLBACK_SUGGESTIONS = {
 export const onlyFree = (list) => (Array.isArray(list) ? list.filter((m) => m?.isFree === true) : []);
 
 export const FILTERS = {
+  // GrexLabs: GET /v1/models is OpenRouter-shaped ({ id, name, context_length,
+  // pricing, free }) and lists the whole catalogue. Only ":free" ids answer
+  // without a key (a paid id returns HTTP 403 with an sk-gl- notice), so the
+  // filter keeps ":free" and flags it isFree.
+  "grexlabs-free": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "" && m.id.endsWith(":free"))
+      .map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        isFree: true,
+        contextLength: Number.isFinite(m.context_length) ? m.context_length : undefined,
+      }))
+      .sort((a, b) => (b.contextLength || 0) - (a.contextLength || 0)),
+
   // BlockRun catalogue: { data: [{ id, name, context_window, billing_mode,
   // available }] }. Only "free" ids answer without a key; a paid id returns HTTP
   // 402 with an x402 challenge and must never be offered as a free option.
