@@ -49,7 +49,7 @@ export function resolveToolChoice(body) {
 }
 
 export function buildToolSystemPrompt(tools, options = {}) {
-  const base = serializeToolsToPrompt(tools);
+  const base = serializeToolsToPrompt(tools, { detail: options?.detail });
   if (!base) return "";
 
   const extra = [];

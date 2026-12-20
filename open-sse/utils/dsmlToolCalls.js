@@ -59,6 +59,48 @@ export function parseDsmlToolCalls(text) {
     remaining = remaining.slice(0, openIdx) + remaining.slice(openIdx + fullMatch.length);
   }
 
+  // 1b. Dialect A2: `<...DSML... invoke name="...">...</...DSML... invoke>`
+  // blocks that arrive WITHOUT the enclosing `<...DSML... calls>` wrapper (model
+  // dropped or truncated the wrapper). Without this pass the invoke tags get
+  // stripped and only the parameter VALUES would leak into the visible answer.
+  const bareInvokeRe = new RegExp(
+    `<${FW}DSML${FW}\\s+invoke\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/${FW}DSML${FW}\\s+invoke>`,
+    "gi"
+  );
+  const bareInvokeMatches = [...remaining.matchAll(bareInvokeRe)];
+  if (bareInvokeMatches.length > 0) {
+    const bareRanges = [];
+    for (const m of bareInvokeMatches) {
+      const toolName = m[1];
+      const invokeBody = m[2];
+      const paramRe = new RegExp(
+        `<(?:${FW}DSML${FW}\\s+)?parameter\\s+name="([^"]+)"[^>]*>([\\s\\S]*?)<\\/(?:${FW}DSML${FW}\\s+)?parameter>`,
+        "gi"
+      );
+      const args = {};
+      let param;
+      while ((param = paramRe.exec(invokeBody)) !== null) {
+        let val = param[2].trim();
+        try {
+          if ((val.startsWith("{") && val.endsWith("}")) || (val.startsWith("[") && val.endsWith("]"))) {
+            val = JSON.parse(val);
+          }
+        } catch {}
+        args[param[1]] = val;
+      }
+      toolCalls.push({
+        id: `call_dsml_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+        type: "function",
+        function: { name: toolName, arguments: JSON.stringify(args) },
+      });
+      bareRanges.push([m.index, m.index + m[0].length]);
+    }
+    bareRanges.sort((a, b) => b[0] - a[0]);
+    for (const [start, end] of bareRanges) {
+      remaining = remaining.slice(0, start) + remaining.slice(end);
+    }
+  }
+
   // 2. Dialect B: Named tags <｜DSML｜:tool_name> ... </｜DSML｜:tool_name>
   let cleaned = "";
   while (remaining.length > 0) {
@@ -100,6 +142,21 @@ export function parseDsmlToolCalls(text) {
   // Strip stray tags and FINISHED marker
   const strayRe = new RegExp(`<\\/?${FW}DSML${FW}[^>]*>\\n*`, "gi");
   cleaned = cleaned.replace(strayRe, "").replace(/FINISHED/g, "").trim();
+
+  // No bindable call but DSML markup was present: never leave the raw
+  // parameter payload behind as chat text (it leaks tool arguments).
+  if (toolCalls.length === 0 && hasDsmlToolCalls(text)) {
+    // Re-scrub from the ORIGINAL text: `cleaned` already lost the tags above,
+    // so its parameter values must be dropped at the source instead.
+    const blockRe = new RegExp(`<${FW}DSML${FW}[^>]*>[\\s\\S]*?<\\/${FW}DSML${FW}[^>]*>`, "gi");
+    cleaned = String(text)
+      .replace(blockRe, "")
+      .replace(strayRe, "")
+      .replace(/FINISHED/g, "")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
 
   return { content: cleaned, toolCalls, holdback: "" };
 }

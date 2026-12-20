@@ -169,6 +169,24 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
 }
 
 // Translate response chunk: target -> openai -> source
+// Upstream error frames carry `error` instead of `choices` (e.g. the DeepSeek
+// `hint` "Content is too long"). Response translators drop them; map to the
+// client's own error envelope so the stream fails loudly instead of going empty.
+function mapUpstreamErrorFrame(chunk, sourceFormat) {
+  if (!chunk || !chunk.error || chunk.choices) return null;
+  const message = typeof chunk.error === "string"
+    ? chunk.error
+    : chunk.error.message || "Upstream provider error";
+  const errType = typeof chunk.error === "object" && chunk.error.type
+    ? chunk.error.type
+    : "upstream_error";
+  if (sourceFormat === FORMATS.CLAUDE) {
+    const mappedType = errType === "invalid_request_error" ? "invalid_request_error" : "api_error";
+    return [{ type: "error", error: { type: mappedType, message } }];
+  }
+  return [chunk];
+}
+
 export function translateResponse(targetFormat, sourceFormat, chunk, state) {
   ensureInitialized();
   // If same format, return as-is — except the tool name may still be cloaked:
@@ -189,7 +207,10 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
   const directFn = responseRegistry.get(`${targetFormat}:${sourceFormat}`);
   if (directFn) {
     const converted = directFn(chunk, state);
-    const directResults = converted ? (Array.isArray(converted) ? converted : [converted]) : [];
+    let directResults = converted ? (Array.isArray(converted) ? converted : [converted]) : [];
+    if (directResults.length === 0) {
+      directResults = mapUpstreamErrorFrame(chunk, sourceFormat) || [];
+    }
     return restoreToolNames(directResults, state?.toolNameMap);
   }
 
@@ -219,6 +240,10 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
       }
       results = finalResults;
     }
+  }
+
+  if (results.length === 0) {
+    results = mapUpstreamErrorFrame(chunk, sourceFormat) || [];
   }
 
   results = restoreToolNames(results, state?.toolNameMap);

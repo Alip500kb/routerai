@@ -296,6 +296,7 @@ function transformSSE(deepseekStream, model, handlers = {}) {
   const created = Math.floor(Date.now() / 1000);
   let emittedRole = false;
   let currentPath = "";
+  let hintError = null;
   const thinkingModel = isThinkingModel(streamModel);
   const searchResults = [];
 
@@ -328,6 +329,12 @@ function transformSSE(deepseekStream, model, handlers = {}) {
         };
 
         const { finishOnce: finishStream, hasFinished } = createFinishOnceGuard(() => {
+          if (hintError) {
+            emit({ error: { message: hintError, type: "invalid_request_error", code: "input_exceeds_limit" } });
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+            return;
+          }
           const citations = appendSearchCitations(searchResults, streamModel);
           if (citations) {
             ensureRole();
@@ -449,6 +456,11 @@ function transformSSE(deepseekStream, model, handlers = {}) {
                 continue;
               }
 
+              if (data && (data.type === "error" || (typeof data.finish_reason === "string" && data.p === undefined))) {
+                hintError = String(data.content || data.message || "DeepSeek rejected the request");
+                continue;
+              }
+
               const p = data?.p;
               const o = data?.o;
               const v = data?.v;
@@ -556,6 +568,7 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   let reasoningContent = "";
   let rawContent = "";
   let currentPath = "";
+  let hintError = null;
   const streamModel = model || "deepseek-web";
   const thinkingModel = isThinkingModel(streamModel);
   const searchResults = [];
@@ -612,6 +625,10 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
       const payload = line.replace(/^data:\s*/, "").trim();
       try {
         const data = JSON.parse(payload);
+        if (data && (data.type === "error" || (typeof data.finish_reason === "string" && data.p === undefined))) {
+          hintError = String(data.content || data.message || "DeepSeek rejected the request");
+          continue;
+        }
         const p = data?.p;
         const v = data?.v;
 
@@ -681,7 +698,7 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   const citations = appendSearchCitations(searchResults, streamModel);
   if (citations) content += `\n\n${citations}`;
 
-  return { content, reasoningContent, rawContent };
+  return { content, reasoningContent, rawContent, hintError };
 }
 
 async function collectSSEContent(deepseekStream, model, handlers = {}) {
@@ -742,6 +759,31 @@ export function messagesToPrompt(messages, historyWindow = 0) {
   }
 
   return parts.join("\n\n").replace(/!\[.*?\]\(.*?\)/g, "");
+}
+
+// DeepSeek's web chat rejects a prompt over 32,768 tokens with an SSE
+// `event: hint` frame ("Content is too long...", finish_reason
+// input_exceeds_limit) and sends no content at all — the client would see an
+// empty stream. The upstream tokenizer is not the same as cl100k, so this
+// estimator is deliberately a little conservative: word/punct runs, CJK
+// weighted per character.
+const DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET = 30000;
+
+export function estimateDeepSeekTokens(text) {
+  if (!text) return 0;
+  const re =
+    /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
+  let tokens = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const s = m[0];
+    const code = s.charCodeAt(0);
+    if (code >= 0x3040) tokens += 0.55; // CJK / kana / hangul
+    else if (/^[0-9]+$/.test(s)) tokens += s.length <= 3 ? 1 : Math.ceil(s.length / 3); // digits pack ~3 per token
+    else if (/^[A-Za-z0-9_]+$/.test(s)) tokens += s.length <= 5 ? 1 : Math.ceil(s.length / 4);
+    else tokens += 1;
+  }
+  return Math.ceil(tokens);
 }
 
 async function acquireAccessToken(userToken, signal, log, proxyOptions = null) {
@@ -1108,8 +1150,80 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         log?.info?.("DEEPSEEK-WEB", `vision: ${vision.fileIds.length} image(s) attached`);
       }
 
-      const transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(visionMessages)) : visionMessages;
-      const promptMessages = [...toolContractMsg, ...transcript];
+      let transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(visionMessages)) : visionMessages;
+      let activeContract = toolPrompt;
+
+      const buildPromptFrom = (contract, turnsSlice) =>
+        messagesToPrompt(
+          [...(contract ? [{ role: "system", content: contract }] : []), ...turnsSlice],
+          historyWindow
+        ) || contract || "";
+
+      let fittedPrompt = buildPromptFrom(activeContract, transcript);
+      let fittedTokens = estimateDeepSeekTokens(fittedPrompt);
+      if (fittedTokens > DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET) {
+        const beforeTokens = fittedTokens;
+
+        // 1) Compact the tool contract (description/schema prose) before
+        //    touching the conversation: the contract is the biggest fixed cost.
+        if (toolMode) {
+          for (const detail of ["compact", "minimal"]) {
+            const compactPrompt = buildToolSystemPrompt(bodyObj.tools, { toolChoice, detail });
+            if (!compactPrompt) break;
+            const candidate = buildPromptFrom(compactPrompt, transcript);
+            const tokens = estimateDeepSeekTokens(candidate);
+            if (tokens < fittedTokens) {
+              activeContract = compactPrompt;
+              fittedPrompt = candidate;
+              fittedTokens = tokens;
+            }
+            if (fittedTokens <= DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET) break;
+          }
+        }
+
+        // 2) Drop the oldest conversation turns until it fits.
+        if (fittedTokens > DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET) {
+          const sys = transcript.filter((m) => m.role === "system" || m.role === "developer");
+          const conv = transcript.filter((m) => m.role !== "system" && m.role !== "developer");
+          while (fittedTokens > DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET && conv.length > 1) {
+            conv.shift();
+            while (conv.length > 1 && conv[0].role === "tool") conv.shift();
+            transcript = [...sys, ...conv];
+            fittedPrompt = buildPromptFrom(activeContract, transcript);
+            fittedTokens = estimateDeepSeekTokens(fittedPrompt);
+          }
+        }
+
+        // 3) Truncate the largest remaining message bodies (client system
+        //    prompts included — they are often the biggest single block).
+        for (let pass = 0; pass < 4 && fittedTokens > DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET; pass++) {
+          const candidates = transcript
+            .map((m) => ({ m, len: extractMessageText(m.content).length }))
+            .filter((x) => x.len >= 2000)
+            .sort((a, b) => b.len - a.len);
+          if (candidates.length === 0) break;
+          let changed = false;
+          for (const { m, len } of candidates) {
+            if (fittedTokens <= DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET) break;
+            const text = extractMessageText(m.content);
+            const keep = Math.max(1000, Math.floor(len * 0.5));
+            m.content = `${text.slice(0, keep)}\n…[truncated ${len - keep} chars to fit the model input limit]…`;
+            fittedPrompt = buildPromptFrom(activeContract, transcript);
+            fittedTokens = estimateDeepSeekTokens(fittedPrompt);
+            changed = true;
+          }
+          if (!changed) break;
+        }
+
+        log?.info?.(
+          "DEEPSEEK-WEB",
+          `prompt fitted: ${beforeTokens} -> ${fittedTokens} est tokens (budget ${DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET})`
+        );
+      }
+      const promptMessages = [
+        ...(activeContract ? [{ role: "system", content: activeContract }] : []),
+        ...transcript,
+      ];
 
       // The hash chain covers the conversation turns only. System messages are
       // left out on purpose: the tool contract carries a per-request nonce and
@@ -1131,7 +1245,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       let useResume = false;
       let sentHashes = fullHashes;
       let resumeSkip = "";
-      let prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+      let prompt = fittedPrompt;
       // Images that the outgoing prompt actually mentions keep their file id;
       // a marker that fell outside the history window must not drag an
       // unrelated file into ref_file_ids.
@@ -1160,7 +1274,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           // the old turns server-side, but the system prompt is not replayed for
           // us, and a resumed turn that loses it changes the model's behaviour.
           const systemMsgs = transcript.filter((m) => m.role === "system" || m.role === "developer");
-          const deltaPrompt = messagesToPrompt([...toolContractMsg, ...systemMsgs, ...delta], 10_000);
+          const deltaPrompt = messagesToPrompt(
+            [...(activeContract ? [{ role: "system", content: activeContract }] : []), ...systemMsgs, ...delta],
+            10_000
+          );
           if (deltaPrompt) {
             prompt = deltaPrompt;
             refFileIds = refIdsFor(prompt);
@@ -1256,7 +1373,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         });
         parentMessageId = null;
         reusedSession = false;
-        prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+        prompt = buildPromptFrom(activeContract, transcript);
         refFileIds = refIdsFor(prompt);
         sentHashes = fullHashes;
         ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId, null, false));
@@ -1377,7 +1494,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
               };
 
               try {
-                const { content, rawContent } = await consumeDeepSeekSSE(resp.body, clientModel, {
+                const { content, rawContent, hintError } = await consumeDeepSeekSSE(resp.body, clientModel, {
                   onThinking: (text) => {
                     ensureRole();
                     chunk({ reasoning_content: text });
@@ -1385,6 +1502,12 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                   onMessageId: rememberMessageId,
                 });
                 await finalizeSession();
+                if (hintError && !content && !rawContent) {
+                  ensureRole();
+                  emit({ error: { message: hintError, type: "invalid_request_error", code: "input_exceeds_limit" } });
+                  close();
+                  return;
+                }
 
                 // Parse from RAW so DSML tags survive cleanDeepSeekToken, then
                 // strip the transport markers (FINISHED, citations, leftover
@@ -1440,10 +1563,18 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         };
       }
 
-      const { content, reasoningContent, rawContent } = await collectSSEContent(resp.body, clientModel, {
+      const { content, reasoningContent, rawContent, hintError } = await collectSSEContent(resp.body, clientModel, {
         onMessageId: rememberMessageId,
       });
       await finalizeSession();
+      if (hintError && !content) {
+        return {
+          response: errorResponse(400, `DeepSeek: ${hintError}`, "input_exceeds_limit"),
+          url: COMPLETION_URL,
+          headers: reqHeaders,
+          transformedBody: requestPayload,
+        };
+      }
 
       let finalContent = content;
       if (toolMode) {

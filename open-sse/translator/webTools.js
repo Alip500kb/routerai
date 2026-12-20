@@ -242,23 +242,54 @@ export function stripRanges(text, ranges) {
  * Serialize an OpenAI `tools` array into a system-prompt block that instructs the
  * web UI model how to invoke a tool (emit a `<tool>{...}</tool>` block).
  */
-export function serializeToolsToPrompt(tools) {
+/** Recursively drop `description`/`examples` strings from a JSON schema. */
+function stripSchemaProse(node, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 8) return node;
+  if (Array.isArray(node)) return node.map((n) => stripSchemaProse(n, depth + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "description" || k === "examples" || k === "title") continue;
+    out[k] = typeof v === "object" && v !== null ? stripSchemaProse(v, depth + 1) : v;
+  }
+  return out;
+}
+
+/** Names + types + required only — the last-resort schema form. */
+function minimalSchema(schema) {
+  const props = schema?.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const shape = {};
+  for (const [name, def] of Object.entries(props)) {
+    shape[name] = typeof def?.type === "string" ? def.type : "any";
+  }
+  const required = Array.isArray(schema?.required) ? schema.required : [];
+  return { type: "object", properties: shape, required };
+}
+
+export function serializeToolsToPrompt(tools, options = {}) {
   if (!Array.isArray(tools) || tools.length === 0) return "";
 
   const nonce = getToolNonce(tools);
   if (!nonce) return "";
 
+  const detail = options?.detail || "full";
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
   const lines = [];
   for (const t of tools) {
     const fn = t?.function || t;
     if (!fn?.name) continue;
-    const desc = typeof fn.description === "string" && fn.description ? fn.description : "";
+    let desc = typeof fn.description === "string" && fn.description ? fn.description : "";
     let params = "";
     try {
-      params = fn.parameters ? JSON.stringify(fn.parameters) : "";
+      if (fn.parameters) {
+        if (detail === "full") params = JSON.stringify(fn.parameters);
+        else if (detail === "compact") params = JSON.stringify(stripSchemaProse(fn.parameters));
+        else params = JSON.stringify(minimalSchema(fn.parameters));
+      }
     } catch {
       params = "";
     }
+    if (detail !== "full") desc = clip(desc, detail === "compact" ? 240 : 120);
     lines.push(
       `- ${fn.name}${desc ? `: ${desc}` : ""}${params ? `\n  parameters: ${params}` : ""}`
     );
