@@ -102,6 +102,35 @@ export function tolerantJsonParse(text) {
   return null;
 }
 
+const ARG_WRAPPER_KEYS = ["arguments", "args", "parameters", "params", "input"];
+
+/**
+ * Unwrap nested argument envelopes the model sometimes adds:
+ *   {"name":"execute_code","arguments":{"arguments":{"code":"…"}}}
+ *   {"name":"tool_call","arguments":{"arguments":{"calls":[…]}}}
+ * and the string-wrapped form `arguments: "{\"arguments\":{…}}"`.
+ * Stops when the object is not a single-key wrapper.
+ */
+function unwrapArgEnvelopes(args, depth = 0) {
+  if (depth > 3 || !args || typeof args !== "object" || Array.isArray(args)) return args;
+  if (typeof args === "string") {
+    const parsed = tolerantJsonParse(args);
+    if (!parsed || typeof parsed !== "object") return args;
+    return unwrapArgEnvelopes(parsed, depth + 1);
+  }
+  const keys = Object.keys(args);
+  if (keys.length === 1 && ARG_WRAPPER_KEYS.includes(keys[0])) {
+    const inner = args[keys[0]];
+    if (typeof inner === "string") {
+      const parsed = tolerantJsonParse(inner);
+      if (parsed && typeof parsed === "object") return unwrapArgEnvelopes(parsed, depth + 1);
+    } else if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      return unwrapArgEnvelopes(inner, depth + 1);
+    }
+  }
+  return args;
+}
+
 function parseCallObject(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
   let name = obj.name ?? obj.tool ?? obj.tool_name ?? obj.function;
@@ -114,6 +143,7 @@ function parseCallObject(obj) {
     const parsed = tolerantJsonParse(args);
     args = parsed && typeof parsed === "object" ? parsed : {};
   }
+  args = unwrapArgEnvelopes(args);
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     args = {};
     for (const [k, v] of Object.entries(obj)) if (!RESERVED_KEYS.has(k)) args[k] = v;
@@ -772,6 +802,56 @@ function collectFamilies(raw, catalogue) {
     if (calls.length) families.push({ calls, spans });
   }
 
+  // 10b. XML-tag form using the TOOL NAME as the element:
+  //      <execute_code code="import os…"></execute_code>
+  //      <terminal command="date -Is"></terminal>
+  // The model writes arguments as attributes and sometimes the payload as the
+  // body. Only declared tool names are considered. Collected across ALL tools
+  // first so the calls keep their document order.
+  if (catalogue.size) {
+    const found = [];
+    for (const declared of catalogue.keys()) {
+      const esc = declared.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tagRe = new RegExp(`<${esc}\\b([^<>]*)>([\\s\\S]*?)</${esc}>`, "gi");
+      const selfRe = new RegExp(`<${esc}\\b([^<>]*?)/>`, "gi");
+      const schema = catalogue.get(declared) || {};
+      const props = Object.keys(schema.properties || {});
+      const build = (attrText, body) => {
+        const attrs = attrsOf(attrText);
+        const args = {};
+        let keys = 0;
+        for (const [k, v] of Object.entries(attrs)) {
+          if (k === "string" || k === "type") continue;
+          args[k] = paramValue({ string: attrs.string }, v);
+          keys += 1;
+        }
+        const trimmedBody = extractCdata(String(body ?? "").trim());
+        if (trimmedBody) {
+          const bodyKey = ["code", "content", "command", "prompt", "text", "input", "query", "path"].find(
+            (k) => props.includes(k) && args[k] === undefined
+          ) || (props.length === 1 ? props[0] : null);
+          if (bodyKey) {
+            args[bodyKey] = trimmedBody;
+            keys += 1;
+          }
+        }
+        return keys === 0 ? null : { name: declared, arguments: args };
+      };
+      for (const m of raw.matchAll(tagRe)) {
+        const call = build(m[1], m[2]);
+        if (call) found.push({ index: m.index, call, span: m[0] });
+      }
+      for (const m of raw.matchAll(selfRe)) {
+        const call = build(m[1], "");
+        if (call) found.push({ index: m.index, call, span: m[0] });
+      }
+    }
+    found.sort((a, b) => a.index - b.index);
+    if (found.length) {
+      families.push({ calls: found.map((f) => f.call), spans: found.map((f) => f.span) });
+    }
+  }
+
   // 11. A bare JSON object naming a declared tool, anywhere in the prose.
   //     Brace-counted (not regex) so arbitrarily nested arguments parse, and
   //     guarded twice: the name must be one the client offered, and only the
@@ -893,6 +973,15 @@ function scrubReplyContent(raw, spans, catalogue = null, hadMarkup = false) {
       }
     }
     if (!changed) break;
+  }
+  // XML elements named after a declared tool (<execute_code …>…</execute_code>)
+  // are tool markup whatever the parser made of them.
+  if (catalogue) {
+    for (const declared of catalogue.keys()) {
+      const esc = declared.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      content = content.replace(new RegExp(`<${esc}\\b[^<>]*>[\\s\\S]*?<\\/${esc}>`, "gi"), "");
+      content = content.replace(new RegExp(`<${esc}\\b[^<>]*?/>`, "gi"), "");
+    }
   }
   // Unclosed markup: everything from a stray DSML/XML tag onward is residue.
   const dsmlAt = content.search(DSML_ANY_RE);

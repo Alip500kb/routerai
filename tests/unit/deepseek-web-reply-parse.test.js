@@ -85,6 +85,17 @@ const TOOLS = [
   {
     type: "function",
     function: {
+      name: "execute_code",
+      parameters: {
+        type: "object",
+        properties: { code: { type: "string" } },
+        required: ["code"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "tool_call",
       parameters: {
         type: "object",
@@ -206,6 +217,60 @@ describe("DeepSeek Web reply parsing — bundles, dialects, truncation", () => {
     ]);
     expect(names(r)).toEqual(["read_file"]);
     expect(r.dropped).toContain("nonexistent_tool");
+  });
+});
+
+describe("DeepSeek Web reply parsing — wrapped arguments and XML-tag calls", () => {
+  it("unwraps a double-wrapped arguments envelope", () => {
+    const raw = '<tool>{"name":"execute_code","arguments":{"arguments":{"code":"print(1)"}}}</tool>';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(names(r)).toEqual(["execute_code"]);
+    expect(r.calls[0].arguments).toEqual({ code: "print(1)" });
+    expect(r.content).toBe("");
+  });
+
+  it("unwraps a string-wrapped arguments envelope", () => {
+    const raw = '<tool>{"name":"terminal","arguments":"{\\"arguments\\":{\\"command\\":\\"ls\\"}}"}</tool>';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(names(r)).toEqual(["terminal"]);
+    expect(r.calls[0].arguments).toEqual({ command: "ls" });
+  });
+
+  it("expands a tool_call bundle whose arguments are double-wrapped", () => {
+    const raw =
+      '<tool>{"name":"tool_call","arguments":{"arguments":{"calls":[{"name":"todo_list","arguments":' +
+      '{"merge":true,"todos":[{"content":"x","id":"t6","status":"completed"}]}}]}}}</tool>';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(names(r)).toEqual(["todo_list"]);
+    expect(r.calls[0].arguments).toEqual({ merge: true, todos: [{ content: "x", id: "t6", status: "completed" }] });
+    expect(r.content).toBe("");
+  });
+
+  it("parses the XML-tag dialect <toolname attr=\"…\">body</toolname>", () => {
+    const raw =
+      'Retry: argumen sebelumnya terbungkus string.\n\n' +
+      '<execute_code code="import hashlib\nprint(\'hello\')"></execute_code>\n' +
+      '<terminal command="date -Is; sha256sum a b"></terminal>\n';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(names(r)).toEqual(["execute_code", "terminal"]);
+    expect(r.calls[0].arguments.code).toBe("import hashlib\nprint('hello')");
+    expect(r.calls[1].arguments.command).toBe("date -Is; sha256sum a b");
+    expect(r.content).toBe("Retry: argumen sebelumnya terbungkus string.");
+  });
+
+  it("uses the element body for a single-property tool and scrubs it", () => {
+    const raw = '<execute_code>print(2+2)</execute_code>';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(names(r)).toEqual(["execute_code"]);
+    expect(r.calls[0].arguments).toEqual({ code: "print(2+2)" });
+    expect(r.content).toBe("");
+  });
+
+  it("scrubs an XML-tag call whose name is not declared", () => {
+    const raw = '<unknown_tool code="x">print(1)</unknown_tool>\nDone.';
+    const r = parseToolCallReply(raw, TOOLS);
+    expect(r.calls).toEqual([]);
+    expect(r.content).toContain("Done.");
   });
 });
 
