@@ -13,6 +13,16 @@ import {
   emitToolCallChunks,
   buildToolCallResponse,
 } from "./deepseekWebToolBridge.js";
+import {
+  rewriteVisionMessages,
+  imageRefsOf,
+  loadImageBytes,
+  extensionForMime,
+  VisionFileCache,
+  VISION_MAX_IMAGES,
+  VISION_MAX_TOTAL_BYTES,
+} from "./deepseekWebVision.js";
+import { parseDataUri, fetchImageAsBase64 } from "../translator/concerns/image.js";
 
 const DEEPSEEK_WEB_BASE = "https://chat.deepseek.com";
 const DEEPSEEK_API_BASE = `${DEEPSEEK_WEB_BASE}/api`;
@@ -53,6 +63,9 @@ const tokenCache = new Map();
 // message id, which is what makes the next turn a real continuation instead of
 // a fresh thread inside the same session.
 const sessionCache = new Map();
+// digest+account -> DeepSeek file id. A file id is bound to the DeepSeek account
+// (access token), so the key carries the token.
+const visionFileCache = new VisionFileCache();
 const CACHE_MAX_SIZE = 200;
 const SESSION_TTL_MS = 45 * 60 * 1000;
 
@@ -114,8 +127,12 @@ export function deriveConversationKey(bodyObj) {
   for (const m of msgs) {
     if (String(m?.role || "") !== "user") continue;
     const text = extractMessageText(m?.content).trim();
-    if (!text) continue;
-    return `h:${crypto.createHash("sha256").update(text).digest("hex").slice(0, 24)}`;
+    // An image-only first message still identifies its thread: fold the image
+    // fingerprints in so two picture threads do not share the "default" bucket.
+    const refs = imageRefsOf(m?.content);
+    if (!text && refs.length === 0) continue;
+    const seed = refs.length > 0 ? `${text}\nimg:${refs.join(",")}` : text;
+    return `h:${crypto.createHash("sha256").update(seed).digest("hex").slice(0, 24)}`;
   }
   return "default";
 }
@@ -835,7 +852,10 @@ function wrapStreamWithCleanup(responseStream, cleanup) {
   });
 }
 
-async function getPowChallenge(accessToken, signal, proxyOptions = null) {
+const UPLOAD_PATH = "/api/v0/file/upload_file";
+const FETCH_FILES_PATH = "/api/v0/file/fetch_files";
+
+async function getPowChallenge(accessToken, signal, proxyOptions = null, targetPath = "/api/v0/chat/completion") {
   const resp = await proxyAwareFetch(`${DEEPSEEK_API_BASE}/v0/chat/create_pow_challenge`, {
     method: "POST",
     headers: {
@@ -843,7 +863,7 @@ async function getPowChallenge(accessToken, signal, proxyOptions = null) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${accessToken}`,
     },
-    body: JSON.stringify({ target_path: "/api/v0/chat/completion" }),
+    body: JSON.stringify({ target_path: targetPath }),
     signal: signal ?? undefined,
   }, proxyOptions);
   if (!resp.ok) throw new Error(`create_pow_challenge HTTP ${resp.status}`);
@@ -851,6 +871,167 @@ async function getPowChallenge(accessToken, signal, proxyOptions = null) {
   const bizData = json?.data?.biz_data || json?.biz_data;
   if (!bizData?.challenge?.challenge) throw new Error(`No PoW challenge: code=${json?.code}`);
   return bizData.challenge;
+}
+
+function visionFileKey(userToken, digest) {
+  return `${userToken}:${digest}`;
+}
+
+function digestOf(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+function bizDataOf(json) {
+  return json?.data?.biz_data || json?.biz_data || null;
+}
+
+/**
+ * Upload one image to DeepSeek's file service and return its file id.
+ * The web client sends the PoW for the upload target path plus three headers:
+ * X-File-Size, X-Model-Type, X-Thinking-Enabled.
+ */
+async function uploadImageFile(accessToken, image, { modelType, thinkingEnabled }, signal, log, proxyOptions = null) {
+  const powChallenge = await getPowChallenge(accessToken, signal, proxyOptions, UPLOAD_PATH);
+  const powAnswer = await solvePow(powChallenge, signal);
+  const form = new FormData();
+  const filename = `image-${image.digest.slice(0, 12)}.${extensionForMime(image.mime)}`;
+  form.append("file", new Blob([image.buffer], { type: image.mime }), filename);
+
+  const resp = await proxyAwareFetch(`${DEEPSEEK_API_BASE}/v0/file/upload_file`, {
+    method: "POST",
+    headers: {
+      ...FAKE_HEADERS,
+      Authorization: `Bearer ${accessToken}`,
+      "X-Ds-Pow-Response": powAnswer,
+      "X-File-Size": String(image.buffer.length),
+      "X-Model-Type": modelType || "default",
+      "X-Thinking-Enabled": thinkingEnabled ? "1" : "0",
+    },
+    body: form,
+    signal: signal ?? undefined,
+  }, proxyOptions);
+
+  const json = await resp.json().catch(() => null);
+  const biz = bizDataOf(json);
+  if (!resp.ok || !biz?.id) {
+    const msg = json?.msg || biz?.biz_msg || `upload_file HTTP ${resp.status}`;
+    throw new Error(`DeepSeek image upload failed: ${msg}`);
+  }
+  log?.info?.("DEEPSEEK-WEB", `Image uploaded (${image.buffer.length} bytes, ${image.mime}) -> ${biz.id}`);
+  return biz.id;
+}
+
+/**
+ * Poll the file service until every id is parsed and passes the audit.
+ * The chat call must not reference a PENDING/PARSING file: the model answers
+ * without the image, silently.
+ */
+async function waitForFilesReady(accessToken, fileIds, signal, log, proxyOptions = null, timeoutMs = 60000) {
+  const pending = new Set(fileIds.filter(Boolean));
+  if (pending.size === 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const query = [...pending].map((id) => `file_ids=${encodeURIComponent(id)}`).join("&");
+    const resp = await proxyAwareFetch(`${DEEPSEEK_API_BASE}/v0/file/fetch_files?${query}`, {
+      headers: { ...FAKE_HEADERS, Authorization: `Bearer ${accessToken}` },
+      signal: signal ?? undefined,
+    }, proxyOptions);
+    if (!resp.ok) throw new Error(`fetch_files HTTP ${resp.status}`);
+    const json = await resp.json().catch(() => null);
+    const files = bizDataOf(json)?.files;
+    if (!Array.isArray(files) || files.length === 0) throw new Error("fetch_files returned no files");
+    for (const file of files) {
+      const id = file?.id;
+      if (!id) continue;
+      if (file.error_code || ["FAILED", "ERROR"].includes(String(file.status || "").toUpperCase())) {
+        throw new Error(`DeepSeek rejected the image (${file.error_code || file.status})`);
+      }
+      if (["fail", "reject", "block"].includes(String(file.audit_result || "").toLowerCase())) {
+        throw new Error("DeepSeek image audit rejected the image");
+      }
+      if (String(file.status || "").toUpperCase() === "SUCCESS") pending.delete(id);
+    }
+    if (pending.size === 0) return;
+    await new Promise((r) => setTimeout(r, 800));
+  }
+  throw new Error("DeepSeek image processing timed out");
+}
+
+/**
+ * Resolve every image block in `messages` to a DeepSeek file id.
+ *
+ * Returns `{ messages, images, fileIds, markerToFileId, warnings }`:
+ *   messages      - image blocks replaced with `[Attached image N]` markers
+ *   images        - `[{ marker, url }]` in document order
+ *   fileIds       - every uploaded id (sent as ref_file_ids)
+ *   markerToFileId- marker -> file id, so the prompt only references what it shows
+ *   warnings      - human-readable notes for images that could not be uploaded
+ *
+ * Images are uploaded once per (account, digest) and the id is reused, which is
+ * what the web client does when the same screenshot is sent again.
+ */
+async function prepareVisionMessages(messages, { accessToken, userToken, modelType, thinkingEnabled, signal, log, proxyOptions }) {
+  const { messages: rewritten, images } = rewriteVisionMessages(messages);
+  const markerToFileId = new Map();
+  const warnings = [];
+  if (images.length === 0) return { messages: rewritten, images, fileIds: [], markerToFileId, warnings };
+
+  if (images.length > VISION_MAX_IMAGES) {
+    warnings.push(`only the first ${VISION_MAX_IMAGES} images are sent (${images.length} attached)`);
+  }
+  let totalBytes = 0;
+  const toUpload = [];
+  const fileIds = [];
+
+  for (const img of images.slice(0, VISION_MAX_IMAGES)) {
+    const loaded = await loadImageBytes(img.url, { fetchImageAsBase64, parseDataUri });
+    if (!loaded) {
+      warnings.push(`${img.marker}: could not read image bytes`);
+      continue;
+    }
+    totalBytes += loaded.buffer.length;
+    if (totalBytes > VISION_MAX_TOTAL_BYTES) {
+      warnings.push(`${img.marker}: skipped, total image size over the limit`);
+      continue;
+    }
+    const digest = digestOf(loaded.buffer);
+    const cacheKey = visionFileKey(userToken, digest);
+    const cached = visionFileCache.get(cacheKey);
+    if (cached) {
+      markerToFileId.set(img.marker, cached);
+      if (!fileIds.includes(cached)) fileIds.push(cached);
+      continue;
+    }
+    toUpload.push({ img, buffer: loaded.buffer, mime: loaded.mime, digest, cacheKey });
+  }
+
+  for (const item of toUpload) {
+    try {
+      const id = await uploadImageFile(
+        accessToken,
+        item,
+        { modelType, thinkingEnabled },
+        signal,
+        log,
+        proxyOptions
+      );
+      visionFileCache.set(item.cacheKey, id);
+      markerToFileId.set(item.img.marker, id);
+      if (!fileIds.includes(id)) fileIds.push(id);
+    } catch (err) {
+      warnings.push(`${item.img.marker}: upload failed (${err.message})`);
+    }
+  }
+
+  if (fileIds.length > 0) {
+    try {
+      await waitForFilesReady(accessToken, fileIds, signal, log, proxyOptions);
+    } catch (err) {
+      warnings.push(`image processing: ${err.message}`);
+    }
+  }
+
+  return { messages: rewritten, images, fileIds, markerToFileId, warnings };
 }
 
 export class DeepSeekWebExecutor extends BaseExecutor {
@@ -900,7 +1081,34 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       // the history into an ordered transcript: assistant tool_calls and tool
       // results stay in place instead of being appended after the last turn.
       const toolContractMsg = toolPrompt ? [{ role: "system", content: toolPrompt }] : [];
-      const transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(messages)) : messages;
+
+      // Vision: the web API takes images as ref_file_ids, not content blocks.
+      // Replace every image block with a `[Attached image N]` marker, upload
+      // the bytes through the file service, and remember which marker maps to
+      // which file id. Runs BEFORE the tool transcript so the markers survive
+      // the flattening (buildToolTranscript keeps text only).
+      // chatCore may hand over OpenAI content blocks; a client on the Responses
+      // or Claude endpoint has already been translated to the same shape by the
+      // time the executor runs (input_image -> image_url, Claude image -> data
+      // URI), so one rewrite path covers every source format.
+      const vision = await prepareVisionMessages(messages, {
+        accessToken,
+        userToken,
+        modelType,
+        thinkingEnabled,
+        signal,
+        log,
+        proxyOptions,
+      });
+      if (vision.warnings.length > 0) {
+        log?.warn?.("DEEPSEEK-WEB", `vision: ${vision.warnings.join("; ")}`);
+      }
+      const visionMessages = vision.messages;
+      if (vision.fileIds.length > 0) {
+        log?.info?.("DEEPSEEK-WEB", `vision: ${vision.fileIds.length} image(s) attached`);
+      }
+
+      const transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(visionMessages)) : visionMessages;
       const promptMessages = [...toolContractMsg, ...transcript];
 
       // The hash chain covers the conversation turns only. System messages are
@@ -911,7 +1119,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       // every request anyway.
       const turns = transcript.filter((m) => m.role !== "system" && m.role !== "developer");
       const fullHashes = transcriptHashes(turns);
-      const refFileIds = Array.isArray(bodyObj.ref_file_ids) ? bodyObj.ref_file_ids : [];
+      const explicitRefIds = Array.isArray(bodyObj.ref_file_ids) ? bodyObj.ref_file_ids : [];
 
       // Resume vs fresh thread, decided after the session cache lookup below:
       // on a known thread DeepSeek already holds every turn we sent, so only the
@@ -924,6 +1132,20 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       let sentHashes = fullHashes;
       let resumeSkip = "";
       let prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+      // Images that the outgoing prompt actually mentions keep their file id;
+      // a marker that fell outside the history window must not drag an
+      // unrelated file into ref_file_ids.
+      const refIdsFor = (text) => {
+        const ids = [];
+        for (const img of vision.images) {
+          if (!text.includes(img.marker)) continue;
+          const id = vision.markerToFileId.get(img.marker);
+          if (id && !ids.includes(id)) ids.push(id);
+        }
+        for (const id of explicitRefIds) if (id && !ids.includes(id)) ids.push(id);
+        return ids;
+      };
+      let refFileIds = refIdsFor(prompt);
       if (resumeEntry && resumeEntry.parentMessageId != null && Array.isArray(resumeEntry.sentHashes)) {
         const k = commonPrefixLength(fullHashes, resumeEntry.sentHashes);
         const delta = k === resumeEntry.sentHashes.length && k < turns.length ? turns.slice(k) : null;
@@ -941,6 +1163,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           const deltaPrompt = messagesToPrompt([...toolContractMsg, ...systemMsgs, ...delta], 10_000);
           if (deltaPrompt) {
             prompt = deltaPrompt;
+            refFileIds = refIdsFor(prompt);
             sentHashes = fullHashes;
             useResume = true;
           }
@@ -1034,6 +1257,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         parentMessageId = null;
         reusedSession = false;
         prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+        refFileIds = refIdsFor(prompt);
         sentHashes = fullHashes;
         ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId, null, false));
       }

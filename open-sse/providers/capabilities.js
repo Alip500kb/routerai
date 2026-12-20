@@ -261,6 +261,37 @@ const GREXLABS_CAPABILITIES = {
 };
 
 export const PROVIDER_CAPABILITIES = {
+  // DeepSeek Web (chat.deepseek.com via the cookie userToken). The image path is
+  // the file service (upload_file -> ref_file_ids), not content blocks, and it
+  // works for every model id on the web chat (verified 2026-12-20 against a
+  // logged-in account: png/jpeg/webp/gif/bmp upload, fetch_files SUCCESS, and
+  // the model answers the image content). A provider override short-circuits the
+  // pattern table, so every field the model already had is restated here and
+  // only vision flips on. "dsw" is the alias the model list resolves with.
+  "deepseek-web": {
+    "deepseek-v5-chat": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v5-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-chat": {"vision":true,"reasoning":false,"thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v4.1-flash": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":1000000,"maxOutput":384000},
+    "deepseek-v4.1-pro": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"thinkingEffortSupported":true,"contextWindow":1000000,"maxOutput":128000},
+    "deepseek-v4.1-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"thinkingEffortSupported":true,"contextWindow":1000000,"maxOutput":128000},
+    "deepseek-v3": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-r1": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v4-flash-vision-exp": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":1000000,"maxOutput":384000},
+  },
+  dsw: {
+    "deepseek-v5-chat": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v5-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-chat": {"vision":true,"reasoning":false,"thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v4.1-flash": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":1000000,"maxOutput":384000},
+    "deepseek-v4.1-pro": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"thinkingEffortSupported":true,"contextWindow":1000000,"maxOutput":128000},
+    "deepseek-v4.1-reasoner": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"thinkingEffortSupported":true,"contextWindow":1000000,"maxOutput":128000},
+    "deepseek-v3": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-r1": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
+    "deepseek-v4-flash-vision-exp": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":1000000,"maxOutput":384000},
+  },
   // DeepAI's chat endpoint is text-only form-encoded prose: no vision, no
   // grounding/search, no reasoning channel. Tool calling is real (bridged by the
   // executor), so tools stays true.
