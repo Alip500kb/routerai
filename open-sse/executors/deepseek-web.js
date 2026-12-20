@@ -12,6 +12,7 @@ import {
   parseToolCallReply,
   emitToolCallChunks,
   buildToolCallResponse,
+  looksLikeUnexecutedIntent,
 } from "./deepseekWebToolBridge.js";
 import {
   rewriteVisionMessages,
@@ -27,6 +28,15 @@ import { parseDataUri, fetchImageAsBase64 } from "../translator/concerns/image.j
 const DEEPSEEK_WEB_BASE = "https://chat.deepseek.com";
 const DEEPSEEK_API_BASE = `${DEEPSEEK_WEB_BASE}/api`;
 const COMPLETION_URL = `${DEEPSEEK_API_BASE}/v0/chat/completion`;
+
+// A reply that only announces the call ("Let me call delegate_task now.") ends
+// the agent turn with no action. One continuation on the same thread asks for
+// the call itself; the wording names the protocol so the model does not fall
+// back to prose again.
+const UNEXECUTED_INTENT_NUDGE =
+  "You wrote that you would use a tool but did not emit a tool call. " +
+  "Emit the tool call NOW as a <tool>{\"name\": \"<tool_name>\", \"arguments\": { ... }}</tool> block " +
+  "(or the DSML invoke form) and nothing else. Do not explain.";
 
 // Header set the real chat.deepseek.com web client sends. Keep this identical to
 // the browser: a locale typo (en-US vs en_US) or a missing x-app-version is a
@@ -172,20 +182,44 @@ function isSearchModel(model) {
   return m.includes("search") || m.includes("fold");
 }
 
+/**
+ * Classify the SSE `event: hint` error text DeepSeek sends instead of content.
+ * The frame shape is identical for every cause, so the message is the only
+ * signal: a too-long prompt is a 400 the client must see, "Messages too
+ * frequent" is a 429 the gateway should rotate/retry on.
+ */
+export function classifyHintError(message) {
+  const text = String(message || "").toLowerCase();
+  if (/too long|too many tokens|exceed|length/.test(text)) {
+    return { code: "input_exceeds_limit", status: 400, type: "invalid_request_error" };
+  }
+  if (/too frequent|rate|slow down|busy|try again later/.test(text)) {
+    return { code: "rate_limit_exceeded", status: 429, type: "rate_limit_error" };
+  }
+  return { code: "upstream_error", status: 502, type: "upstream_error" };
+}
+
 function cleanDeepSeekToken(text) {
   let cleaned = String(text || "").replace(/FINISHED/g, "").replace(/^(SEARCH|WEB_SEARCH|SEARCHING)\s*/i, "");
   const FW = "[｜|]+";
-  // 1. Nested calls block: <｜｜DSML｜｜ calls> ... </｜｜DSML｜｜ calls>
-  const callsRe = new RegExp(`<${FW}DSML${FW}\\s+calls>[\\s\\S]*?<\\/${FW}DSML${FW}\\s+calls>`, "gi");
+  // 1. Wrapper block: <｜｜DSML｜｜ calls> ... </｜｜DSML｜｜ calls> (or tool_calls)
+  const callsRe = new RegExp(`<${FW}DSML${FW}\\s+(?:calls|tool_calls)>[\\s\\S]*?<\\/${FW}DSML${FW}\\s+(?:calls|tool_calls)>`, "gi");
   // 2. Named tag block: <｜DSML｜:toolName> ... </｜DSML｜:toolName>
   const namedRe = new RegExp(`<${FW}DSML${FW}:\\w+[^>]*>[\\s\\S]*?<\\/${FW}DSML${FW}:\\w+[^>]*>`, "gi");
-  // 3. Stray markup tags & tokens
+  // 3. An invoke block (complete, or truncated to the end of the reply). This
+  //    used to fall through to rule 4, which stripped the TAGS and left the
+  //    parameter VALUES in the visible answer.
+  const invokeRe = new RegExp(`<${FW}DSML${FW}\\s+invoke[^>]*>[\\s\\S]*?(?:<\\/${FW}DSML${FW}\\s+invoke>|$)`, "gi");
+  const paramRe = new RegExp(`<${FW}DSML${FW}\\s+parameter[^>]*>[\\s\\S]*?(?:<\\/${FW}DSML${FW}\\s+parameter>|$)`, "gi");
+  // 4. Stray markup tags & tokens
   const strayRe = new RegExp(`<\\/?${FW}DSML${FW}[^>]*>|<\\/?(?:invoke|parameter)(?:\\s+[^>]*)?>`, "gi");
   const specialDelims = new RegExp(`<${FW}(?:begin of sentence|end of sentence|User|Assistant)${FW}>`, "gi");
 
   cleaned = cleaned
     .replace(callsRe, "")
     .replace(namedRe, "")
+    .replace(invokeRe, "")
+    .replace(paramRe, "")
     .replace(strayRe, "")
     .replace(specialDelims, "");
   return cleaned;
@@ -330,7 +364,8 @@ function transformSSE(deepseekStream, model, handlers = {}) {
 
         const { finishOnce: finishStream, hasFinished } = createFinishOnceGuard(() => {
           if (hintError) {
-            emit({ error: { message: hintError, type: "invalid_request_error", code: "input_exceeds_limit" } });
+            const kind = classifyHintError(hintError);
+            emit({ error: { message: hintError, type: kind.type, code: kind.code } });
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
             controller.close();
             return;
@@ -1494,17 +1529,47 @@ export class DeepSeekWebExecutor extends BaseExecutor {
               };
 
               try {
-                const { content, rawContent, hintError } = await consumeDeepSeekSSE(resp.body, clientModel, {
+                let consumed = await consumeDeepSeekSSE(resp.body, clientModel, {
                   onThinking: (text) => {
                     ensureRole();
                     chunk({ reasoning_content: text });
                   },
                   onMessageId: rememberMessageId,
                 });
+                let parsed = parseToolCallReply(consumed.rawContent || consumed.content, bodyObj.tools);
+
+                // Announced-intent retry: the model said "Let me call X" and
+                // stopped. Continue the same thread once with a nudge; without
+                // this the agent turn dies with zero tool calls.
+                if (parsed.calls.length === 0 && !consumed.hintError &&
+                    lastAssistantMessageId != null &&
+                    looksLikeUnexecutedIntent(consumed.rawContent || consumed.content)) {
+                  log?.info?.("DEEPSEEK-WEB", "Reply announced a tool but emitted no call — retrying with a nudge");
+                  const retryPrompt = prompt;
+                  prompt = UNEXECUTED_INTENT_NUDGE;
+                  const nudged = await performCompletion(sessionId, lastAssistantMessageId, true);
+                  prompt = retryPrompt;
+                  if (nudged.resp.ok) {
+                    const retried = await consumeDeepSeekSSE(nudged.resp.body, clientModel, {
+                      onThinking: (text) => {
+                        ensureRole();
+                        chunk({ reasoning_content: text });
+                      },
+                      onMessageId: rememberMessageId,
+                    });
+                    const retriedParsed = parseToolCallReply(retried.rawContent || retried.content, bodyObj.tools);
+                    if (retriedParsed.calls.length > 0) {
+                      consumed = retried;
+                      parsed = retriedParsed;
+                    }
+                  }
+                }
                 await finalizeSession();
+                const { content, rawContent, hintError } = consumed;
                 if (hintError && !content && !rawContent) {
+                  const kind = classifyHintError(hintError);
                   ensureRole();
-                  emit({ error: { message: hintError, type: "invalid_request_error", code: "input_exceeds_limit" } });
+                  emit({ error: { message: hintError, type: kind.type, code: kind.code } });
                   close();
                   return;
                 }
@@ -1512,9 +1577,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                 // Parse from RAW so DSML tags survive cleanDeepSeekToken, then
                 // strip the transport markers (FINISHED, citations, leftover
                 // markup) out of whatever text we forward as content.
-                const parsed = parseToolCallReply(rawContent || content, bodyObj.tools);
-                const parsedText = formatStreamContent(parsed.content || "", clientModel);
-                const messageText = parsed.calls.length > 0 ? parsedText : content || parsedText;
+                // Always the PARSED (scrubbed) text in tool mode: the raw
+                // `content` accumulator only strips whole DSML blocks and can
+                // still carry a parameter value from an unbound/truncated one.
+                const messageText = formatStreamContent(parsed.content || "", clientModel);
 
                 if (parsed.calls.length > 0) {
                   ensureRole();
@@ -1563,13 +1629,37 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         };
       }
 
-      const { content, reasoningContent, rawContent, hintError } = await collectSSEContent(resp.body, clientModel, {
+      let consumedNonStream = await collectSSEContent(resp.body, clientModel, {
         onMessageId: rememberMessageId,
       });
+      let parsedNonStream = toolMode
+        ? parseToolCallReply(consumedNonStream.rawContent || consumedNonStream.content, bodyObj.tools)
+        : { content: "", calls: [] };
+      if (toolMode && parsedNonStream.calls.length === 0 && !consumedNonStream.hintError &&
+          lastAssistantMessageId != null &&
+          looksLikeUnexecutedIntent(consumedNonStream.rawContent || consumedNonStream.content)) {
+        log?.info?.("DEEPSEEK-WEB", "Reply announced a tool but emitted no call — retrying with a nudge");
+        const retryPrompt = prompt;
+        prompt = UNEXECUTED_INTENT_NUDGE;
+        const nudged = await performCompletion(sessionId, lastAssistantMessageId, true);
+        prompt = retryPrompt;
+        if (nudged.resp.ok) {
+          const retried = await collectSSEContent(nudged.resp.body, clientModel, {
+            onMessageId: rememberMessageId,
+          });
+          const retriedParsed = parseToolCallReply(retried.rawContent || retried.content, bodyObj.tools);
+          if (retriedParsed.calls.length > 0) {
+            consumedNonStream = retried;
+            parsedNonStream = retriedParsed;
+          }
+        }
+      }
       await finalizeSession();
+      const { content, reasoningContent, rawContent, hintError } = consumedNonStream;
       if (hintError && !content) {
+        const kind = classifyHintError(hintError);
         return {
-          response: errorResponse(400, `DeepSeek: ${hintError}`, "input_exceeds_limit"),
+          response: errorResponse(kind.status, `DeepSeek: ${hintError}`, kind.code),
           url: COMPLETION_URL,
           headers: reqHeaders,
           transformedBody: requestPayload,
@@ -1578,7 +1668,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       let finalContent = content;
       if (toolMode) {
-        const parsed = parseToolCallReply(rawContent || content, bodyObj.tools);
+        const parsed = parsedNonStream;
         if (parsed.calls.length > 0) {
           return {
             response: new Response(JSON.stringify(buildToolCallResponse({
@@ -1595,7 +1685,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
             transformedBody: requestPayload,
           };
         }
-        if (!finalContent) finalContent = formatStreamContent(parsed.content || "", clientModel);
+        finalContent = formatStreamContent(parsed.content || "", clientModel);
       }
 
       const message = { role: "assistant", content: finalContent };
