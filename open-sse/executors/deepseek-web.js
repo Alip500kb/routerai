@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
@@ -17,29 +18,106 @@ const DEEPSEEK_WEB_BASE = "https://chat.deepseek.com";
 const DEEPSEEK_API_BASE = `${DEEPSEEK_WEB_BASE}/api`;
 const COMPLETION_URL = `${DEEPSEEK_API_BASE}/v0/chat/completion`;
 
+// Header set the real chat.deepseek.com web client sends. Keep this identical to
+// the browser: a locale typo (en-US vs en_US) or a missing x-app-version is a
+// fingerprint the anti-abuse layer can key on, and it costs nothing to match.
+const CLIENT_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+
 const FAKE_HEADERS = {
   Accept: "*/*",
   "Accept-Encoding": "gzip, deflate, br, zstd",
   "Accept-Language": "en-US,en;q=0.9",
   Origin: DEEPSEEK_WEB_BASE,
   Referer: `${DEEPSEEK_WEB_BASE}/`,
-  "User-Agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+  "User-Agent": CLIENT_UA,
   "X-Client-Bundle-Id": "com.deepseek.chat",
-  "X-Client-Locale": "en-US",
+  "X-Client-Locale": "en_US",
   "X-Client-Platform": "web",
   "X-Client-Version": "2.0.0",
+  "X-App-Version": "2.0.0",
+  "X-Client-Timezone-Offset": String(new Date().getTimezoneOffset() * -60),
+  "sec-ch-ua": '"Not(A:Brand";v="99", "Google Chrome";v="149", "Chromium";v="149"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"macOS"',
+  "Sec-Fetch-Dest": "empty",
+  "Sec-Fetch-Mode": "cors",
+  "Sec-Fetch-Site": "same-origin",
 };
 
 const tokenCache = new Map();
+// One chat_session per conversation (not per account): DeepSeek keeps the
+// thread history server-side and binds it to the session, so two different
+// conversations sharing a session id would read each other's turns. Keyed by
+// "<userToken>:<conversationKey>"; `parentMessageId` is the last assistant
+// message id, which is what makes the next turn a real continuation instead of
+// a fresh thread inside the same session.
 const sessionCache = new Map();
-const CACHE_MAX_SIZE = 100;
+const CACHE_MAX_SIZE = 200;
+const SESSION_TTL_MS = 45 * 60 * 1000;
 
 function evictOldest(cache) {
   if (cache.size >= CACHE_MAX_SIZE) {
     const first = cache.keys().next().value;
     if (first) cache.delete(first);
   }
+}
+
+function pruneExpiredSessions(now = Date.now()) {
+  for (const [key, entry] of sessionCache) {
+    if (now - entry.lastUsedAt > SESSION_TTL_MS) sessionCache.delete(key);
+  }
+}
+
+function sessionCacheKey(userToken, conversationKey) {
+  return `${userToken}:${conversationKey || "default"}`;
+}
+
+function transcriptHash(turn) {
+  const text = extractMessageText(turn?.content);
+  return crypto.createHash("sha256").update(`${turn?.role || ""}:${text}`).digest("hex").slice(0, 16);
+}
+
+function transcriptHashes(messages) {
+  return (messages || []).map(transcriptHash);
+}
+
+// Longest common prefix length between two hash arrays.
+function commonPrefixLength(a, b) {
+  let i = 0;
+  const n = Math.min(a.length, b.length);
+  while (i < n && a[i] === b[i]) i += 1;
+  return i;
+}
+
+/**
+ * Stable per-conversation key derived from the request itself, so the caller
+ * does not have to send anything: the first system+user turn is hashed. Same
+ * thread => same key => same DeepSeek chat_session and parent_message_id.
+ */
+export function deriveConversationKey(bodyObj) {
+  // An explicit thread id from the caller wins. providerSessionId is NOT used:
+  // chatCore derives it from accumulated assistant text, so it changes as the
+  // conversation grows and would give every turn a different key.
+  const hint = bodyObj?.session_id || bodyObj?.conversation_id || bodyObj?.prompt_cache_key;
+  if (typeof hint === "string" && hint.trim()) return `sid:${hint.trim()}`;
+  const rawMsgs = Array.isArray(bodyObj?.messages) ? bodyObj.messages : [];
+  // chatCore appends the tool reminder to whichever user turn is LAST, so the
+  // first user message changes text as the conversation grows. Strip the
+  // injected contract first or the key would drift and every turn would look
+  // like a new conversation.
+  const msgs = stripInjectedToolContract(rawMsgs);
+  // The first user message identifies the thread. The system prompt is left out
+  // on purpose: it can carry per-request text (time, tool list) and a key that
+  // drifts per turn would never hit the cache. A drifting transcript is caught
+  // separately by the hash-prefix check, which falls back to a full send.
+  for (const m of msgs) {
+    if (String(m?.role || "") !== "user") continue;
+    const text = extractMessageText(m?.content).trim();
+    if (!text) continue;
+    return `h:${crypto.createHash("sha256").update(text).digest("hex").slice(0, 24)}`;
+  }
+  return "default";
 }
 
 export function extractUserToken(raw) {
@@ -175,17 +253,6 @@ function resolveModelOptions(model, bodyObj) {
   return { modelType, thinkingEnabled, searchEnabled };
 }
 
-function generateFakeCookie() {
-  const ts = Date.now();
-  const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-  const uid = () =>
-    "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-      const r = (Math.random() * 16) | 0;
-      return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
-    });
-  return `intercom-HWWAFSESTIME=${ts}; HWWAFSESID=${hex(18)}; Hm_lvt_${uid()}=${Math.floor(ts / 1000)}; _frid=${uid()}`;
-}
-
 async function solvePow(challenge, signal) {
   const { algorithm, challenge: challengeStr, salt, difficulty, expire_at, signature, target_path } = challenge;
   if (algorithm !== "DeepSeekHashV1") throw new Error(`Unsupported PoW algorithm: ${algorithm}`);
@@ -204,7 +271,7 @@ async function solvePow(challenge, signal) {
   ).toString("base64");
 }
 
-function transformSSE(deepseekStream, model) {
+function transformSSE(deepseekStream, model, handlers = {}) {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const streamModel = model || "deepseek-web";
@@ -220,6 +287,7 @@ function transformSSE(deepseekStream, model) {
       async start(controller) {
         const reader = deepseekStream.getReader();
         let buffer = "";
+        const emitMessageId = typeof handlers.onMessageId === "function" ? handlers.onMessageId : () => {};
 
         const emit = (obj) => {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
@@ -368,6 +436,13 @@ function transformSSE(deepseekStream, model) {
               const o = data?.o;
               const v = data?.v;
 
+              if (Number.isFinite(Number(data?.response_message_id)) && Number(data?.response_message_id) > 0) {
+                emitMessageId(Number(data.response_message_id));
+              }
+              if (v && typeof v === "object" && v.response && Number(v.response.message_id) > 0) {
+                emitMessageId(Number(v.response.message_id));
+              }
+
               if (v && typeof v === "object" && v.response) {
                 if (v.response.thinking_enabled === true) currentPath = "thinking";
                 else if (v.response.thinking_enabled === false) currentPath = "content";
@@ -469,6 +544,7 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   const searchResults = [];
   const emitThinking = typeof handlers.onThinking === "function" ? handlers.onThinking : () => {};
   const emitContent = typeof handlers.onContent === "function" ? handlers.onContent : () => {};
+  const emitMessageId = typeof handlers.onMessageId === "function" ? handlers.onMessageId : () => {};
 
   const appendByPath = (raw) => {
     const text = formatStreamContent(raw, streamModel);
@@ -521,6 +597,13 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
         const data = JSON.parse(payload);
         const p = data?.p;
         const v = data?.v;
+
+        if (Number.isFinite(Number(data?.response_message_id)) && Number(data?.response_message_id) > 0) {
+          emitMessageId(Number(data.response_message_id));
+        }
+        if (v && typeof v === "object" && v.response && Number(v.response.message_id) > 0) {
+          emitMessageId(Number(v.response.message_id));
+        }
 
         if (v && typeof v === "object" && v.response) {
           if (v.response.thinking_enabled === true) currentPath = "thinking";
@@ -584,8 +667,8 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   return { content, reasoningContent, rawContent };
 }
 
-async function collectSSEContent(deepseekStream, model) {
-  return consumeDeepSeekSSE(deepseekStream, model);
+async function collectSSEContent(deepseekStream, model, handlers = {}) {
+  return consumeDeepSeekSSE(deepseekStream, model, handlers);
 }
 
 function extractMessageText(content) {
@@ -706,7 +789,6 @@ async function createSession(accessToken, signal, proxyOptions = null) {
       ...FAKE_HEADERS,
       "Content-Type": "application/json",
       Authorization: `Bearer ${accessToken}`,
-      Cookie: generateFakeCookie(),
     },
     body: JSON.stringify({}),
     signal: signal ?? undefined,
@@ -796,8 +878,16 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
     const { modelType, thinkingEnabled, searchEnabled } = resolveModelOptions(model, bodyObj);
     const psd = rawCreds.providerSpecificData || {};
-    const persistSession = psd.persistSession === true;
+    // A real browser keeps one chat session per thread and never deletes it.
+    // Creating + deleting a session on every request is both visible server-side
+    // and loses the thread context (parent_message_id resets to null), so persist
+    // by default; `persistSession: false` restores the old create/delete-per-turn
+    // behaviour for anyone who needs a clean session each time.
+    const persistSession = psd.persistSession !== false;
     const historyWindow = typeof psd.historyWindow === "number" && psd.historyWindow > 0 ? psd.historyWindow : 0;
+    const conversationKey = deriveConversationKey(bodyObj);
+    const cacheKey = sessionCacheKey(userToken, conversationKey);
+    pruneExpiredSessions();
 
     try {
       const accessToken = await acquireAccessToken(userToken, signal, log, proxyOptions);
@@ -809,17 +899,63 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       // Drop that copy so the prompt carries exactly one contract, then flatten
       // the history into an ordered transcript: assistant tool_calls and tool
       // results stay in place instead of being appended after the last turn.
-      const promptMessages = toolMode
-        ? [
-            ...(toolPrompt ? [{ role: "system", content: toolPrompt }] : []),
-            ...buildToolTranscript(stripInjectedToolContract(messages)),
-          ]
-        : messages;
+      const toolContractMsg = toolPrompt ? [{ role: "system", content: toolPrompt }] : [];
+      const transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(messages)) : messages;
+      const promptMessages = [...toolContractMsg, ...transcript];
 
-      const prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+      // The hash chain covers the conversation turns only. System messages are
+      // left out on purpose: the tool contract carries a per-request nonce and
+      // Hermes rewrites its own system prompt as the session grows (time, tool
+      // list, memory), so hashing them would break the prefix at index 0 and
+      // resume would never trigger. System instructions are re-sent in full on
+      // every request anyway.
+      const turns = transcript.filter((m) => m.role !== "system" && m.role !== "developer");
+      const fullHashes = transcriptHashes(turns);
       const refFileIds = Array.isArray(bodyObj.ref_file_ids) ? bodyObj.ref_file_ids : [];
 
-      const performCompletion = async (sid) => {
+      // Resume vs fresh thread, decided after the session cache lookup below:
+      // on a known thread DeepSeek already holds every turn we sent, so only the
+      // new tail (the user message, or the assistant tool_call + tool result
+      // pair of an agent loop) goes on the wire, exactly like the web UI. The
+      // tool contract is re-stated so the protocol survives server-side trimming.
+      let resumeEntry = persistSession ? sessionCache.get(cacheKey) : null;
+      if (resumeEntry && Date.now() - resumeEntry.lastUsedAt > SESSION_TTL_MS) resumeEntry = null;
+      let useResume = false;
+      let sentHashes = fullHashes;
+      let resumeSkip = "";
+      let prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+      if (resumeEntry && resumeEntry.parentMessageId != null && Array.isArray(resumeEntry.sentHashes)) {
+        const k = commonPrefixLength(fullHashes, resumeEntry.sentHashes);
+        const delta = k === resumeEntry.sentHashes.length && k < turns.length ? turns.slice(k) : null;
+        const lastRole = delta && delta.length > 0 ? delta[delta.length - 1]?.role : null;
+        if (!delta) {
+          resumeSkip = `k=${k}/${resumeEntry.sentHashes.length} total=${turns.length}`;
+        } else if (lastRole !== "user" && lastRole !== "tool") {
+          resumeSkip = `lastRole=${lastRole}`;
+        }
+        if (delta && (lastRole === "user" || lastRole === "tool")) {
+          // Keep the system instructions on every resumed turn: DeepSeek holds
+          // the old turns server-side, but the system prompt is not replayed for
+          // us, and a resumed turn that loses it changes the model's behaviour.
+          const systemMsgs = transcript.filter((m) => m.role === "system" || m.role === "developer");
+          const deltaPrompt = messagesToPrompt([...toolContractMsg, ...systemMsgs, ...delta], 10_000);
+          if (deltaPrompt) {
+            prompt = deltaPrompt;
+            sentHashes = fullHashes;
+            useResume = true;
+          }
+        }
+      }
+
+      // Captured from the SSE stream (response_message_id / response.message_id)
+      // so the next turn of this thread can continue from it like the web UI does.
+      let lastAssistantMessageId = null;
+      const rememberMessageId = (id) => {
+        const n = Number(id);
+        if (Number.isFinite(n) && n > 0) lastAssistantMessageId = n;
+      };
+
+      const performCompletion = async (sid, parentMessageId = null, resumed = false) => {
         const powChallenge = await getPowChallenge(accessToken, signal, proxyOptions);
         const powAnswer = await solvePow(powChallenge, signal);
         const reqHeaders = {
@@ -827,17 +963,18 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           "Content-Type": "application/json",
           Authorization: `Bearer ${accessToken}`,
           "X-Ds-Pow-Response": powAnswer,
-          "X-Client-Timezone-Offset": String(new Date().getTimezoneOffset() * -60),
-          Cookie: generateFakeCookie(),
         };
         const requestPayload = {
           chat_session_id: sid,
-          parent_message_id: null,
-          model_type: modelType,
+          parent_message_id: parentMessageId,
+          // A resumed thread keeps the model it was created with; the web client
+          // omits model_type there, so we do too.
+          ...(resumed ? {} : { model_type: modelType }),
           prompt,
           ref_file_ids: refFileIds,
           thinking_enabled: thinkingEnabled,
           search_enabled: searchEnabled,
+          action: null,
           preempt: false,
         };
         const resp = await proxyAwareFetch(COMPLETION_URL, {
@@ -851,28 +988,54 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       const acquireSession = async () => {
         if (persistSession) {
-          const cached = sessionCache.get(userToken);
-          if (cached) return { sessionId: cached.sessionId, reused: true };
+          if (resumeEntry) {
+            return {
+              sessionId: resumeEntry.sessionId,
+              parentMessageId: resumeEntry.parentMessageId ?? null,
+              reused: true,
+            };
+          }
           const created = await createSession(accessToken, signal, proxyOptions);
           evictOldest(sessionCache);
-          sessionCache.set(userToken, { sessionId: created, createdAt: Date.now() });
-          return { sessionId: created, reused: false };
+          sessionCache.set(cacheKey, {
+            sessionId: created,
+            parentMessageId: null,
+            sentHashes: [],
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          });
+          return { sessionId: created, parentMessageId: null, reused: false };
         }
-        return { sessionId: await createSession(accessToken, signal, proxyOptions), reused: false };
+        return { sessionId: await createSession(accessToken, signal, proxyOptions), parentMessageId: null, reused: false };
       };
 
-      let { sessionId, reused: reusedSession } = await acquireSession();
-      log?.info?.("DEEPSEEK-WEB", `POST ${COMPLETION_URL}`);
-      let { resp, reqHeaders, requestPayload } = await performCompletion(sessionId);
+      let { sessionId, parentMessageId, reused: reusedSession } = await acquireSession();
+      // A resumed thread only accepts a continuation of its own last message;
+      // a fresh thread (or a caller with persistSession:false) starts at null.
+      if (!useResume) parentMessageId = null;
+      log?.info?.(
+        "DEEPSEEK-WEB",
+        `POST ${COMPLETION_URL}${useResume ? " (resume)" : ""} · prompt ${prompt.length} chars${useResume ? ` (delta of ${turns.length} turns)` : resumeSkip ? ` (no-resume: ${resumeSkip})` : ""}`
+      );
+      let { resp, reqHeaders, requestPayload } = await performCompletion(sessionId, parentMessageId, useResume);
 
       if (!resp.ok && persistSession && reusedSession) {
         log?.warn?.("DEEPSEEK-WEB", "Reused session failed, retrying with fresh session");
-        sessionCache.delete(userToken);
+        sessionCache.delete(cacheKey);
         sessionId = await createSession(accessToken, signal, proxyOptions);
         evictOldest(sessionCache);
-        sessionCache.set(userToken, { sessionId, createdAt: Date.now() });
+        sessionCache.set(cacheKey, {
+          sessionId,
+          parentMessageId: null,
+          sentHashes: [],
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+        });
+        parentMessageId = null;
         reusedSession = false;
-        ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId));
+        prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
+        sentHashes = fullHashes;
+        ({ resp, reqHeaders, requestPayload } = await performCompletion(sessionId, null, false));
       }
 
       if (!resp.ok) {
@@ -891,7 +1054,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           }
         } catch {}
 
-        if (persistSession) sessionCache.delete(userToken);
+        if (persistSession) sessionCache.delete(cacheKey);
         deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
         return {
           response: errorResponse(status, errMsg),
@@ -910,7 +1073,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
             const errMsg = `DeepSeek error ${parsed.code}: ${parsed.message}`;
             const status = parsed.code === 40003 ? 401 : parsed.code === 40002 ? 429 : 502;
             if (parsed.code === 40003) tokenCache.delete(userToken);
-            if (persistSession) sessionCache.delete(userToken);
+            if (persistSession) sessionCache.delete(cacheKey);
             deleteSessionOnDeepSeek(accessToken, sessionId).catch(() => {});
             return {
               response: errorResponse(status, errMsg, parsed.code),
@@ -932,9 +1095,21 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         } catch {}
       }
 
-      const cleanupFn = persistSession
-        ? async () => {}
-        : () => deleteSessionOnDeepSeek(accessToken, sessionId);
+      // End-of-turn bookkeeping: a persisted thread keeps its session and records
+      // the assistant message id for the next turn; a one-shot session is deleted
+      // (old behaviour) when persistSession is false.
+      const finalizeSession = async () => {
+        if (persistSession) {
+          const entry = sessionCache.get(cacheKey);
+          if (entry) {
+            if (lastAssistantMessageId != null) entry.parentMessageId = lastAssistantMessageId;
+            entry.sentHashes = sentHashes;
+            entry.lastUsedAt = Date.now();
+          }
+          return;
+        }
+        await deleteSessionOnDeepSeek(accessToken, sessionId);
+      };
 
       const clientModel = typeof model === "string" && model.trim() ? model.trim() : "deepseek-web";
 
@@ -983,8 +1158,9 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                     ensureRole();
                     chunk({ reasoning_content: text });
                   },
+                  onMessageId: rememberMessageId,
                 });
-                await cleanupFn();
+                await finalizeSession();
 
                 // Parse from RAW so DSML tags survive cleanDeepSeekToken, then
                 // strip the transport markers (FINISHED, citations, leftover
@@ -1008,7 +1184,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                 chunk({}, "stop");
                 close();
               } catch (err) {
-                cleanupFn().catch(() => {});
+                finalizeSession().catch(() => {});
                 try {
                   controller.error(err);
                 } catch {}
@@ -1027,8 +1203,8 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           };
         }
 
-        const openaiStream = transformSSE(resp.body, clientModel);
-        const wrappedStream = wrapStreamWithCleanup(openaiStream, cleanupFn);
+        const openaiStream = transformSSE(resp.body, clientModel, { onMessageId: rememberMessageId });
+        const wrappedStream = wrapStreamWithCleanup(openaiStream, finalizeSession);
         return {
           response: new Response(wrappedStream, {
             status: 200,
@@ -1040,8 +1216,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         };
       }
 
-      const { content, reasoningContent, rawContent } = await collectSSEContent(resp.body, clientModel);
-      await cleanupFn();
+      const { content, reasoningContent, rawContent } = await collectSSEContent(resp.body, clientModel, {
+        onMessageId: rememberMessageId,
+      });
+      await finalizeSession();
 
       let finalContent = content;
       if (toolMode) {
