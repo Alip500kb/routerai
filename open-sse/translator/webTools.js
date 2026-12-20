@@ -326,6 +326,11 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
 
   const toolCalls = [];
   const acceptedRanges = [];
+  // A candidate whose `_nonce` does not match the one we handed out is held
+  // back rather than discarded: the model can garble a random token, and a
+  // dropped call would surface as raw `<tool>` markup in the chat. The nonce
+  // only breaks ties — it is never the sole reason a resolvable call is lost.
+  const nonceRejected = [];
   for (const candidate of candidates) {
     const parsed = parseLooseJsonObject(candidate.raw);
     const emittedName =
@@ -336,19 +341,31 @@ export function parseToolCallsFromText(text, idSeed = "call", requestedTools) {
           : null;
     if (!emittedName) continue;
 
-    if (nonce && parsed && parsed._nonce !== undefined && parsed._nonce !== nonce) continue;
-
     const name =
       resolveRequestedToolName(emittedName, requestedToolNames) ||
       (candidate.requireRequestedTool ? null : emittedName);
     if (!name || (candidate.requireRequestedTool && requestedToolNames.length === 0)) continue;
     const args = toArgumentsString(parsed?.arguments);
-    toolCalls.push({
+    const call = {
       id: `${idSeed}_${toolCalls.length}`,
       type: "function",
       function: { name, arguments: args },
-    });
+    };
+
+    if (nonce && parsed && parsed._nonce !== undefined && parsed._nonce !== nonce) {
+      nonceRejected.push({ call, range: { start: candidate.start, end: candidate.end } });
+      continue;
+    }
+
+    toolCalls.push(call);
     acceptedRanges.push({ start: candidate.start, end: candidate.end });
+  }
+
+  if (toolCalls.length === 0 && nonceRejected.length > 0) {
+    for (const [index, entry] of nonceRejected.entries()) {
+      toolCalls.push({ ...entry.call, id: `${idSeed}_${index}` });
+      acceptedRanges.push(entry.range);
+    }
   }
 
   if (toolCalls.length === 0) {

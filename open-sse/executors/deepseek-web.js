@@ -4,8 +4,10 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { solveDeepSeekPowAsync } from "../lib/deepseek-pow-worker.js";
 import {
   hasTools,
+  resolveToolChoice,
   buildToolSystemPrompt,
-  renderSpecialMessages,
+  stripInjectedToolContract,
+  buildToolTranscript,
   parseToolCallReply,
   emitToolCallChunks,
   buildToolCallResponse,
@@ -153,13 +155,18 @@ function createFinishedDrainScheduler(finishStream, drainMs = 750) {
 function resolveModelOptions(model, bodyObj) {
   const m = (model || "").toLowerCase();
   const modelType = m.includes("pro") || m.includes("expert") ? "expert" : "default";
+  // `reasoning_effort: "none"|"off"|"disabled"` is an explicit opt-out, not a
+  // request to think — treat only a real effort level as a thinking trigger.
+  const effortRaw = typeof bodyObj?.reasoning_effort === "string" ? bodyObj.reasoning_effort.toLowerCase() : "";
+  const effortEnabled =
+    !!bodyObj?.reasoning_effort && !["none", "off", "disabled", "0", "false"].includes(effortRaw);
   const thinkingEnabled =
     m.includes("r1") ||
     m.includes("think") ||
     m.includes("reason") ||
     bodyObj?.thinking_enabled === true ||
     bodyObj?.thinking === true ||
-    !!bodyObj?.reasoning_effort;
+    effortEnabled;
   const searchEnabled =
     m.includes("search") ||
     bodyObj?.search_enabled === true ||
@@ -441,7 +448,15 @@ function transformSSE(deepseekStream, model) {
   );
 }
 
-async function collectSSEContent(deepseekStream, model) {
+/**
+ * Read a DeepSeek SSE stream and accumulate the answer.
+ *
+ * `handlers.onThinking` fires for every thinking fragment as it arrives, so a
+ * caller that has to buffer the final answer (the tool-calling path) can still
+ * keep the client's stream alive while the model thinks. `onContent` fires for
+ * answer text.
+ */
+async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   const decoder = new TextDecoder();
   const reader = deepseekStream.getReader();
   let buffer = "";
@@ -452,16 +467,27 @@ async function collectSSEContent(deepseekStream, model) {
   const streamModel = model || "deepseek-web";
   const thinkingModel = isThinkingModel(streamModel);
   const searchResults = [];
+  const emitThinking = typeof handlers.onThinking === "function" ? handlers.onThinking : () => {};
+  const emitContent = typeof handlers.onContent === "function" ? handlers.onContent : () => {};
 
   const appendByPath = (raw) => {
-    rawContent += raw;
     const text = formatStreamContent(raw, streamModel);
-    if (!text) return;
     let path = currentPath;
     if (!path && thinkingModel) path = "thinking";
     else if (!path && isSearchModel(streamModel)) path = "content";
-    if (path === "thinking") reasoningContent += text;
-    else content += text;
+    if (path === "thinking") {
+      reasoningContent += text;
+      emitThinking(text);
+      return;
+    }
+    // Only answer text feeds `rawContent`: it is what the tool-call parser
+    // reads, and a reasoning model that echoes its own thinking as the answer
+    // would otherwise ship the thought twice (once as reasoning_content, once
+    // inside the parsed content).
+    rawContent += raw;
+    if (!text) return;
+    content += text;
+    emitContent(text);
   };
 
   const applyFragmentType = (frag) => {
@@ -558,6 +584,10 @@ async function collectSSEContent(deepseekStream, model) {
   return { content, reasoningContent, rawContent };
 }
 
+async function collectSSEContent(deepseekStream, model) {
+  return consumeDeepSeekSSE(deepseekStream, model);
+}
+
 function extractMessageText(content) {
   if (Array.isArray(content)) {
     return content.filter((c) => c.type === "text").map((c) => String(c.text || "")).join("\n");
@@ -581,7 +611,7 @@ export function messagesToPrompt(messages, historyWindow = 0) {
       if (text) conversation.push({ role: m.role, text });
       if (m.role === "user") lastUserContent = text;
     } else if (m.role === "tool") {
-      if (text) conversation.push({ role: "tool", text: `(${m.name || "tool"}) ${text}` });
+      if (text) conversation.push({ role: "tool", text, name: m.name || "tool" });
     }
   }
 
@@ -592,13 +622,17 @@ export function messagesToPrompt(messages, historyWindow = 0) {
     historyWindow > 0 ? historyWindow : conversation.length > 1 ? DEFAULT_AUTO_HISTORY_WINDOW : 0;
 
   if (effectiveWindow > 0 && conversation.length > 1) {
-    const recent = conversation.slice(-effectiveWindow);
+    let start = Math.max(0, conversation.length - effectiveWindow);
+    // Never open the transcript on an orphaned tool result: pull the assistant
+    // turn that issued the call back into the window.
+    while (start > 0 && conversation[start].role === "tool") start -= 1;
+    const recent = conversation.slice(start);
     const transcript = recent
       .map((turn) =>
         turn.role === "assistant"
           ? `Assistant: ${turn.text}`
           : turn.role === "tool"
-            ? `Tool result ${turn.text}`
+            ? `Tool Result (${turn.name}):\n${turn.text}`
             : `User: ${turn.text}`
       )
       .join("\n\n");
@@ -767,23 +801,22 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
     try {
       const accessToken = await acquireAccessToken(userToken, signal, log, proxyOptions);
-      const toolMode = hasTools(bodyObj);
-      const toolPrompt = toolMode ? buildToolSystemPrompt(bodyObj.tools) : "";
+      const toolChoice = resolveToolChoice(bodyObj);
+      const toolMode = hasTools(bodyObj) && toolChoice !== "none";
+      const toolPrompt = toolMode ? buildToolSystemPrompt(bodyObj.tools, { toolChoice }) : "";
 
-      // Special turns (assistant tool_calls, tool results) become transcript
-      // lines; the model reasons over them like a normal conversation.
-      const specialTurns = toolMode ? renderSpecialMessages(messages) : [];
+      // chatCore injects the same tool contract for every web-cookie provider.
+      // Drop that copy so the prompt carries exactly one contract, then flatten
+      // the history into an ordered transcript: assistant tool_calls and tool
+      // results stay in place instead of being appended after the last turn.
+      const promptMessages = toolMode
+        ? [
+            ...(toolPrompt ? [{ role: "system", content: toolPrompt }] : []),
+            ...buildToolTranscript(stripInjectedToolContract(messages)),
+          ]
+        : messages;
 
-      const prompt = messagesToPrompt(
-        toolMode
-          ? [
-              ...(toolPrompt ? [{ role: "system", content: toolPrompt }] : []),
-              ...messages.filter((m) => m.role !== "tool" && !(m.role === "assistant" && Array.isArray(m.tool_calls))),
-              ...specialTurns.map((t) => ({ role: t.role, content: t.text })),
-            ]
-          : messages,
-        historyWindow
-      );
+      const prompt = messagesToPrompt(promptMessages, historyWindow) || toolPrompt || "";
       const refFileIds = Array.isArray(bodyObj.ref_file_ids) ? bodyObj.ref_file_ids : [];
 
       const performCompletion = async (sid) => {
@@ -907,44 +940,81 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       if (stream !== false) {
         if (toolMode) {
-          // Buffer the model's full answer, then translate a detected tool
-          // call into OpenAI tool_calls deltas (RAG web backend only speaks
-          // text, so calls can only be classified once the answer completes).
-          const { content, reasoningContent, rawContent } = await collectSSEContent(resp.body, clientModel);
-          // parse from RAW so DSML tags survive cleanDeepSeekToken; fall back to cleaned
-          const parsed = parseToolCallReply(rawContent || content);
-          await cleanupFn();
-
+          // The web backend only speaks text, so a tool call can only be
+          // classified once the answer is complete. Thinking fragments are
+          // still forwarded live, so a long think never looks like a stalled
+          // stream to the client while the answer is buffered.
           const encoder = new TextEncoder();
           const id = `chatcmpl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           const created = Math.floor(Date.now() / 1000);
           let roleEmitted = false;
-          const outStream = new ReadableStream({
-            start(controller) {
-              const emit = (obj) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
-              const chunk = (delta, finish) => emit({ id, object: "chat.completion.chunk", created, model: clientModel, choices: [{ index: 0, delta, finish_reason: finish ?? null }] });
-              const ensureRole = () => { if (!roleEmitted) { roleEmitted = true; chunk({ role: "assistant", content: "" }); } };
 
-              if (parsed.calls.length > 0) {
-                if (parsed.content) {
-                  ensureRole();
-                  chunk({ content: parsed.content });
+          const outStream = new ReadableStream({
+            async start(controller) {
+              const emit = (obj) => {
+                try {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+                } catch {}
+              };
+              const chunk = (delta, finish) =>
+                emit({
+                  id,
+                  object: "chat.completion.chunk",
+                  created,
+                  model: clientModel,
+                  choices: [{ index: 0, delta, finish_reason: finish ?? null }],
+                });
+              const ensureRole = () => {
+                if (!roleEmitted) {
+                  roleEmitted = true;
+                  chunk({ role: "assistant", content: "" });
                 }
-                if (reasoningContent) chunk({ reasoning_content: reasoningContent });
-                if (emitToolCallChunks(chunk, ensureRole, parsed.calls)) {
+              };
+              const close = () => {
+                try {
                   controller.enqueue(encoder.encode("data: [DONE]\n\n"));
                   controller.close();
+                } catch {}
+              };
+
+              try {
+                const { content, rawContent } = await consumeDeepSeekSSE(resp.body, clientModel, {
+                  onThinking: (text) => {
+                    ensureRole();
+                    chunk({ reasoning_content: text });
+                  },
+                });
+                await cleanupFn();
+
+                // Parse from RAW so DSML tags survive cleanDeepSeekToken, then
+                // strip the transport markers (FINISHED, citations, leftover
+                // markup) out of whatever text we forward as content.
+                const parsed = parseToolCallReply(rawContent || content, bodyObj.tools);
+                const parsedText = formatStreamContent(parsed.content || "", clientModel);
+                const messageText = parsed.calls.length > 0 ? parsedText : content || parsedText;
+
+                if (parsed.calls.length > 0) {
+                  ensureRole();
+                  if (messageText) chunk({ content: messageText });
+                  // emitToolCallChunks terminates the choice with
+                  // finish_reason "tool_calls".
+                  emitToolCallChunks(chunk, ensureRole, parsed.calls);
+                  close();
                   return;
                 }
-              }
 
-              ensureRole();
-              if (parsed.content) chunk({ content: parsed.content });
-              if (reasoningContent) chunk({ reasoning_content: reasoningContent });
-              chunk({}, "stop");
-              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-              controller.close();
+                ensureRole();
+                if (messageText) chunk({ content: messageText });
+                chunk({}, "stop");
+                close();
+              } catch (err) {
+                cleanupFn().catch(() => {});
+                try {
+                  controller.error(err);
+                } catch {}
+              }
             },
+            cancel() {},
           });
           return {
             response: new Response(outStream, {
@@ -973,13 +1043,14 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       const { content, reasoningContent, rawContent } = await collectSSEContent(resp.body, clientModel);
       await cleanupFn();
 
+      let finalContent = content;
       if (toolMode) {
-        const parsed = parseToolCallReply(rawContent || content);
+        const parsed = parseToolCallReply(rawContent || content, bodyObj.tools);
         if (parsed.calls.length > 0) {
           return {
             response: new Response(JSON.stringify(buildToolCallResponse({
               model: clientModel,
-              messageText: parsed.content || null,
+              messageText: formatStreamContent(parsed.content || "", clientModel) || null,
               calls: parsed.calls,
               reasoningContent,
             })), {
@@ -991,9 +1062,10 @@ export class DeepSeekWebExecutor extends BaseExecutor {
             transformedBody: requestPayload,
           };
         }
+        if (!finalContent) finalContent = formatStreamContent(parsed.content || "", clientModel);
       }
 
-      const message = { role: "assistant", content };
+      const message = { role: "assistant", content: finalContent };
       if (reasoningContent) message.reasoning_content = reasoningContent;
       const openaiResponse = {
         id: `chatcmpl-${Date.now()}`,
