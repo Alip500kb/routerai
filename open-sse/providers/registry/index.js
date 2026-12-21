@@ -153,6 +153,7 @@ import p161 from "./kilo-free.js";
 import p162 from "./blockrun.js";
 import p163 from "./deepai.js";
 import p164 from "./grexlabs.js";
+import p165 from "./adcode.js";
 
 export default [
   p0,
@@ -309,4 +310,5 @@ export default [
   p162,
   p163,
   p164,
+  p165,
 ];

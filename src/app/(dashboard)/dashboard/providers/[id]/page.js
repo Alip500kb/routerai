@@ -2082,7 +2082,14 @@ export default function ProviderDetailPage() {
           onClose={() => setShowIFlowCookieModal(false)}
         />
       )}
-      {/* ADCODE REMOVED */}
+      {providerId === "adcode" && (
+        <AdcodeAuthModal
+          isOpen={showAdcodeModal}
+          providerInfo={providerInfo}
+          onSuccess={handleOAuthSuccess}
+          onClose={() => setShowAdcodeModal(false)}
+        />
+      )}
       <AddApiKeyModal
         isOpen={showAddApiKeyModal}
         provider={providerId}

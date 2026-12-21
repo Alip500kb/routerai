@@ -29,6 +29,7 @@ import { getNousUsage } from "./usage/nous.js";
 import { getFreePiUsage } from "./usage/freepi.js";
 import { getAwsQuickUsage } from "./usage/aws-quick.js";
 import { getJetBrainsUsage } from "./usage/jetbrains.js";
+import { getAdcodeUsage } from "./usage/adcode.js";
 import {
   getIflowUsage,
   getOllamaUsage,
@@ -96,6 +97,8 @@ const USAGE_HANDLERS = {
   jb: (c) => getJetBrainsUsage(c, c.proxyOptions),
   grazie: (c) => getJetBrainsUsage(c, c.proxyOptions),
   junie: (c) => getJetBrainsUsage(c, c.proxyOptions),
+  adcode: (c) => getAdcodeUsage(c, c.proxyOptions),
+  adc: (c) => getAdcodeUsage(c, c.proxyOptions),
 };
 
 // Qoder intl/CN share one usage path: PATs must be exchanged to a job token

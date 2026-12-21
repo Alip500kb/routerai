@@ -82,10 +82,16 @@ const OAUTH_TEST_CONFIG = {
   adcode: {
     checkExpiry: false,
     refreshable: false,
-    customTest: async (connection) => {
-      const token = connection.apiKey || connection.accessToken || connection.token;
-      if (!token) return { valid: false, error: "No token or credentials found" };
-      return { valid: true };
+    customTest: async (connection, effectiveProxy) => {
+      const { getAdcodeUsage } = await import("open-sse/services/usage/adcode.js");
+      const usage = await getAdcodeUsage(connection, effectiveProxy);
+      if (usage?.message && (!usage.quotas || Object.keys(usage.quotas).length === 0)) {
+        return { valid: false, error: usage.message };
+      }
+      if (usage?.message) {
+        return { valid: false, error: usage.message };
+      }
+      return { valid: true, message: usage?.plan || "ADCode connection verified" };
     },
   },
   claude: { checkExpiry: true, refreshable: true },
