@@ -13,6 +13,7 @@ import {
   emitToolCallChunks,
   buildToolCallResponse,
   looksLikeUnexecutedIntent,
+  scrubThinkingText,
 } from "./deepseekWebToolBridge.js";
 import {
   rewriteVisionMessages,
@@ -330,6 +331,8 @@ function transformSSE(deepseekStream, model, handlers = {}) {
   const created = Math.floor(Date.now() / 1000);
   let emittedRole = false;
   let currentPath = "";
+  let rawThinking = "";
+  let emittedThinkingLen = 0;
   let hintError = null;
   const thinkingModel = isThinkingModel(streamModel);
   const searchResults = [];
@@ -443,7 +446,12 @@ function transformSSE(deepseekStream, model, handlers = {}) {
           if (!path && thinkingModel) path = "thinking";
           else if (!path && isSearchModel(streamModel)) path = "content";
           if (path === "thinking") {
-            chunk({ reasoning_content: text });
+            rawThinking += text;
+            const clean = scrubThinkingText(rawThinking, handlers.tools);
+            if (clean.length <= emittedThinkingLen) return;
+            const delta = clean.slice(emittedThinkingLen);
+            emittedThinkingLen = clean.length;
+            chunk({ reasoning_content: delta });
           } else {
             chunk({ content: text });
           }
@@ -602,6 +610,8 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
   let content = "";
   let reasoningContent = "";
   let rawContent = "";
+  let rawThinking = "";
+  let emittedThinkingLen = 0;
   let currentPath = "";
   let hintError = null;
   const streamModel = model || "deepseek-web";
@@ -617,8 +627,16 @@ async function consumeDeepSeekSSE(deepseekStream, model, handlers = {}) {
     if (!path && thinkingModel) path = "thinking";
     else if (!path && isSearchModel(streamModel)) path = "content";
     if (path === "thinking") {
-      reasoningContent += text;
-      emitThinking(text);
+      // Reasoning text is scrubbed before it reaches reasoning_content: the
+      // model sometimes writes its tool call (or echoes the transcript) inside
+      // a THINK fragment, and none of that may leak into the thinking channel.
+      rawThinking += text;
+      const clean = scrubThinkingText(rawThinking, handlers.tools);
+      if (clean.length <= emittedThinkingLen) return;
+      const delta = clean.slice(emittedThinkingLen);
+      emittedThinkingLen = clean.length;
+      reasoningContent = clean;
+      emitThinking(delta);
       return;
     }
     // Only answer text feeds `rawContent`: it is what the tool-call parser
@@ -1187,6 +1205,11 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       let transcript = toolMode ? buildToolTranscript(stripInjectedToolContract(visionMessages)) : visionMessages;
       let activeContract = toolPrompt;
+      // Hashes before any fitting: used to tell whether the fitter changed the
+      // conversation turns (dropped / truncated). A fitted transcript no longer
+      // matches what DeepSeek holds server-side, so resume must be disabled.
+      const preFitTurns = transcript.filter((m) => m.role !== "system" && m.role !== "developer");
+      const preFitHashes = transcriptHashes(preFitTurns);
 
       const buildPromptFrom = (contract, turnsSlice) =>
         messagesToPrompt(
@@ -1268,6 +1291,14 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       // every request anyway.
       const turns = transcript.filter((m) => m.role !== "system" && m.role !== "developer");
       const fullHashes = transcriptHashes(turns);
+      // Did fitting change the conversation turns (dropped or truncated)? Then
+      // the thread DeepSeek holds server-side still carries the untrimmed
+      // history, and continuing it puts the over-budget context back in the
+      // model's window — the upstream rejects that with a hint error and an
+      // empty stream. A fitted prompt must start a fresh thread.
+      const transcriptFitted =
+        turns.length !== preFitTurns.length ||
+        fullHashes.some((h, i) => h !== preFitHashes[i]);
       const explicitRefIds = Array.isArray(bodyObj.ref_file_ids) ? bodyObj.ref_file_ids : [];
 
       // Resume vs fresh thread, decided after the session cache lookup below:
@@ -1280,7 +1311,13 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       let useResume = false;
       let sentHashes = fullHashes;
       let resumeSkip = "";
+      let resumeDeltaTurns = 0;
       let prompt = fittedPrompt;
+      if (transcriptFitted && resumeEntry) {
+        sessionCache.delete(cacheKey);
+        resumeEntry = null;
+        resumeSkip = "prompt-fitted";
+      }
       // Images that the outgoing prompt actually mentions keep their file id;
       // a marker that fell outside the history window must not drag an
       // unrelated file into ref_file_ids.
@@ -1314,10 +1351,19 @@ export class DeepSeekWebExecutor extends BaseExecutor {
             10_000
           );
           if (deltaPrompt) {
-            prompt = deltaPrompt;
-            refFileIds = refIdsFor(prompt);
-            sentHashes = fullHashes;
-            useResume = true;
+            const deltaTokens = estimateDeepSeekTokens(deltaPrompt);
+            if (deltaTokens > DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET) {
+              // The delta alone (system prompt + contract + new turns) is over
+              // the input limit: fall back to the fitted full prompt on a fresh
+              // thread instead of sending an over-limit resume.
+              resumeSkip = `delta=${deltaTokens}>${DEEPSEEK_WEB_PROMPT_TOKEN_BUDGET}`;
+            } else {
+              prompt = deltaPrompt;
+              refFileIds = refIdsFor(prompt);
+              sentHashes = fullHashes;
+              useResume = true;
+              resumeDeltaTurns = delta.length;
+            }
           }
         }
       }
@@ -1390,7 +1436,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
       if (!useResume) parentMessageId = null;
       log?.info?.(
         "DEEPSEEK-WEB",
-        `POST ${COMPLETION_URL}${useResume ? " (resume)" : ""} · prompt ${prompt.length} chars${useResume ? ` (delta of ${turns.length} turns)` : resumeSkip ? ` (no-resume: ${resumeSkip})` : ""}`
+        `POST ${COMPLETION_URL}${useResume ? " (resume)" : ""} · prompt ${prompt.length} chars${useResume ? ` (delta of ${resumeDeltaTurns}/${turns.length} turns)` : resumeSkip ? ` (no-resume: ${resumeSkip})` : ""}`,
       );
       let { resp, reqHeaders, requestPayload } = await performCompletion(sessionId, parentMessageId, useResume);
 
@@ -1535,6 +1581,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                     chunk({ reasoning_content: text });
                   },
                   onMessageId: rememberMessageId,
+                  tools: bodyObj.tools,
                 });
                 let parsed = parseToolCallReply(consumed.rawContent || consumed.content, bodyObj.tools);
 
@@ -1556,6 +1603,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
                         chunk({ reasoning_content: text });
                       },
                       onMessageId: rememberMessageId,
+                      tools: bodyObj.tools,
                     });
                     const retriedParsed = parseToolCallReply(retried.rawContent || retried.content, bodyObj.tools);
                     if (retriedParsed.calls.length > 0) {
@@ -1616,7 +1664,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
           };
         }
 
-        const openaiStream = transformSSE(resp.body, clientModel, { onMessageId: rememberMessageId });
+        const openaiStream = transformSSE(resp.body, clientModel, { onMessageId: rememberMessageId, tools: bodyObj.tools });
         const wrappedStream = wrapStreamWithCleanup(openaiStream, finalizeSession);
         return {
           response: new Response(wrappedStream, {
@@ -1631,6 +1679,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
 
       let consumedNonStream = await collectSSEContent(resp.body, clientModel, {
         onMessageId: rememberMessageId,
+        tools: bodyObj.tools,
       });
       let parsedNonStream = toolMode
         ? parseToolCallReply(consumedNonStream.rawContent || consumedNonStream.content, bodyObj.tools)
@@ -1646,6 +1695,7 @@ export class DeepSeekWebExecutor extends BaseExecutor {
         if (nudged.resp.ok) {
           const retried = await collectSSEContent(nudged.resp.body, clientModel, {
             onMessageId: rememberMessageId,
+            tools: bodyObj.tools,
           });
           const retriedParsed = parseToolCallReply(retried.rawContent || retried.content, bodyObj.tools);
           if (retriedParsed.calls.length > 0) {

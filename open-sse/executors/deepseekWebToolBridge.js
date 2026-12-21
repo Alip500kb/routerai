@@ -943,8 +943,75 @@ function stripArgResidue(content, catalogue) {
   return out;
 }
 
-/** Remove every trace of tool markup from the visible answer. */
-function scrubReplyContent(raw, spans, catalogue = null, hadMarkup = false) {
+/**
+ * Skip a balanced `{...}` or `[...]` block starting at index i (string-aware).
+ * Returns the index just past the block, or -1 when it never closes.
+ */
+function skipBalanced(text, i) {
+  const s = String(text ?? "");
+  const open = s[i];
+  if (open !== "{" && open !== "[") return -1;
+  const close = open === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let j = i; j < s.length; j += 1) {
+    const ch = s[j];
+    if (escaped) { escaped = false; continue; }
+    if (ch === "\\") { if (inString) escaped = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return j + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The model sometimes echoes the flattened transcript back as its answer:
+ *
+ *   Tool Result (terminal):
+ *   {"output": "...", "exit_code": 0}
+ *
+ *   Assistant: <the real answer>
+ *
+ * None of that is part of the reply. Drop every "Tool Result (…):" entry with
+ * its JSON payload and strip the "Assistant:" / "User:" role labels.
+ */
+function stripTranscriptEcho(text) {
+  const src = String(text ?? "");
+  if (!/Tool Result \(|(?:^|\n)[ \t]*(?:Assistant|User):/i.test(src)) return src;
+  let out = "";
+  let last = 0;
+  const labelRe = /(^|\n)[ \t]*Tool Result \([^)\n]*\):[ \t]*\n?/gi;
+  let m;
+  while ((m = labelRe.exec(src)) !== null) {
+    out += src.slice(last, m.index + m[1].length);
+    let i = m.index + m[0].length;
+    // Skip the payload that follows the label: a JSON block if there is one,
+    // otherwise the remainder of the line.
+    let j = i;
+    while (j < src.length && /[ \t\r\n]/.test(src[j])) j += 1;
+    if (src[j] === "{" || src[j] === "[") {
+      const end = skipBalanced(src, j);
+      if (end > 0) i = end;
+    } else {
+      const nl = src.indexOf("\n", i);
+      i = nl === -1 ? src.length : nl;
+    }
+    last = i;
+    labelRe.lastIndex = i;
+  }
+  out += src.slice(last);
+  return out.replace(/(^|\n)[ \t]*(?:Assistant|User):[ \t]*/g, "$1");
+}
+
+/**
+ * Remove every trace of tool markup from the visible answer. */
+export function scrubReplyContent(raw, spans, catalogue = null, hadMarkup = false) {
   let content = String(raw ?? "");
   for (const span of spans) {
     if (span) content = content.split(span).join("");
@@ -998,7 +1065,19 @@ function scrubReplyContent(raw, spans, catalogue = null, hadMarkup = false) {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   if (hadMarkup && catalogue) content = stripArgResidue(content, catalogue);
-  return content;
+  content = stripTranscriptEcho(content);
+  return content.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Reasoning (thinking) text goes through the same scrubber: the model
+ * sometimes writes its tool call inside a THINK fragment, or echoes the
+ * transcript back there. Nothing that looks like tool markup may reach
+ * reasoning_content either.
+ */
+export function scrubThinkingText(raw, requestedTools = null) {
+  const catalogue = catalogueOf(requestedTools);
+  return scrubReplyContent(raw, [], catalogue, false);
 }
 
 /**
