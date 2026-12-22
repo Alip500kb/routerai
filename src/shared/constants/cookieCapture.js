@@ -162,6 +162,11 @@ export const COOKIE_CAPTURE = {
     domains: ["qwencloud.com"],
     fullCookieHeader: true,
   },
+  "yuanbao-web": {
+    label: "Capture from Yuanbao",
+    domains: ["yuanbao.tencent.com"],
+    cookies: ["hy_user", "hy_token"],
+  },
   "tencent-aistudio-web": {
     label: "Capture from Tencent AI Studio",
     domains: ["aistudio.tencent.ai"],

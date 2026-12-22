@@ -292,6 +292,32 @@ export const PROVIDER_CAPABILITIES = {
     "deepseek-r1": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":false,"contextWindow":128000,"maxOutput":64000},
     "deepseek-v4-flash-vision-exp": {"vision":true,"reasoning":true,"thinkingFormat":"deepseek","thinkingCanDisable":true,"contextWindow":1000000,"maxOutput":384000},
   },
+  // Tencent Yuanbao Web (yuanbao.tencent.com via hy_user/hy_token cookie). The
+  // executor bridges tools through the prompt contract (deepseekWebToolBridge),
+  // so `tools: true` is real. reasoning is on for the two 深度思考 ids
+  // (hunyuan_t1, deep_seek). contextWindow/maxOutput are not published by the
+  // web client: verify against tokenUsageInfo on a completion (see the kit
+  // README "verify:" list) before trusting the defaults.
+  "yuanbao-web": {
+    hunyuan: { vision: false, reasoning: false, tools: true, thinkingFormat: "hunyuan", contextWindow: 128000, maxOutput: 32000 },
+    "hunyuan-t1": { vision: false, reasoning: true, tools: true, thinkingFormat: "hunyuan", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    "deepseek-v3": { vision: false, reasoning: false, tools: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 32000 },
+    "deepseek-r1": { vision: false, reasoning: true, tools: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    hunyuan_gpt_175B_0404: { vision: false, reasoning: false, tools: true, thinkingFormat: "hunyuan", contextWindow: 128000, maxOutput: 32000 },
+    hunyuan_t1: { vision: false, reasoning: true, tools: true, thinkingFormat: "hunyuan", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    deep_seek_v3: { vision: false, reasoning: false, tools: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 32000 },
+    deep_seek: { vision: false, reasoning: true, tools: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+  },
+  ybw: {
+    hunyuan: { vision: false, reasoning: false, tools: true, thinkingFormat: "hunyuan", contextWindow: 128000, maxOutput: 32000 },
+    "hunyuan-t1": { vision: false, reasoning: true, tools: true, thinkingFormat: "hunyuan", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    "deepseek-v3": { vision: false, reasoning: false, tools: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 32000 },
+    "deepseek-r1": { vision: false, reasoning: true, tools: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    hunyuan_gpt_175B_0404: { vision: false, reasoning: false, tools: true, thinkingFormat: "hunyuan", contextWindow: 128000, maxOutput: 32000 },
+    hunyuan_t1: { vision: false, reasoning: true, tools: true, thinkingFormat: "hunyuan", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+    deep_seek_v3: { vision: false, reasoning: false, tools: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 32000 },
+    deep_seek: { vision: false, reasoning: true, tools: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
+  },
   // DeepAI's chat endpoint is text-only form-encoded prose: no vision, no
   // grounding/search, no reasoning channel. Tool calling is real (bridged by the
   // executor), so tools stays true.

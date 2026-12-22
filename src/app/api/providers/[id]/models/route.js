@@ -13,6 +13,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { fetchCompatibleProviderModels } from "@/lib/compatibleProviderModels.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
+import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
@@ -552,6 +553,31 @@ const PROVIDER_MODELS_CONFIG = {
         models: getStaticProviderModels("grok-cli"),
         warning: result.warning || "Grok CLI returned no live models; using static catalog.",
       };
+    },
+  },
+  "yuanbao-web": {
+    customResolver: async (connection) => {
+      try {
+        const models = await resolveYuanbaoModels(connection, { timeoutMs: 8000 });
+        if (models.length > 0) {
+          return {
+            models: models.map((m) => ({
+              id: m.id,
+              name: m.name || m.id,
+              description: m.description || "",
+            })),
+          };
+        }
+        return {
+          models: getStaticProviderModels("yuanbao-web"),
+          warning: "Yuanbao returned no live models; falling back to the registry seed.",
+        };
+      } catch (error) {
+        return {
+          models: getStaticProviderModels("yuanbao-web"),
+          warning: `Yuanbao live models failed: ${error.message}`,
+        };
+      }
     },
   },
   "ollama-local": {

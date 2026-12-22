@@ -132,4 +132,5 @@ gemini.md
 build.bat
 update.bat
 
-
+# Yuanbao Web QIMEI signer: per-install device fingerprint written at runtime
+open-sse/lib/yuanbao-qimei/qimei-storage.json

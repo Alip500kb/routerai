@@ -23,6 +23,7 @@ import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getLiveCatalogSnapshot, requestLiveCatalogRefresh } from "@/lib/modelCatalog/liveCatalogs.js";
+import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -283,6 +284,30 @@ function readCallerApiKey(request) {
  return (bearer?.[1] || request?.headers?.get("x-api-key") || "").trim() || null;
 }
 
+// Tencent Yuanbao Web publishes its catalogue from the account itself
+// (POST /api/agent/model/list). The resolver is cheap (one JSON POST, no
+// signature) and cached per connection for 10 minutes so a /v1/models call
+// stays fast; a failed refresh falls back to the registry seed.
+const YUANBAO_CATALOG_TTL_MS = 10 * 60 * 1000;
+const yuanbaoCatalogCache = new Map(); // connection id -> { ids, expiresAt }
+
+async function getYuanbaoLiveModelIds(conn) {
+  const key = conn?.id || "yuanbao-web";
+  const hit = yuanbaoCatalogCache.get(key);
+  if (hit && Date.now() < hit.expiresAt) return hit.ids;
+  try {
+    const models = await resolveYuanbaoModels(conn, { timeoutMs: 4000 });
+    const ids = models.map((m) => m.id).filter(Boolean);
+    if (ids.length > 0) {
+      yuanbaoCatalogCache.set(key, { ids, expiresAt: Date.now() + YUANBAO_CATALOG_TTL_MS });
+      return ids;
+    }
+  } catch {
+    /* fall back to the registry seed */
+  }
+  return null;
+}
+
 const modelsCache = new Map();
 const CACHE_TTL_MS = 60 * 1000; // 60s cache
 
@@ -532,6 +557,12 @@ export async function buildModelsList(kindFilter, options = {}) {
       if (isCompatibleProvider && rawModelIds.length === 0 && !skipDynamicFetch) {
         // Do not make synchronous blocking HTTP fetches on /v1/models listing
         rawModelIds = [];
+      }
+
+      // Tencent Yuanbao Web: the account's own catalogue replaces the seed.
+      if (providerId === "yuanbao-web" && !hasExplicitEnabledModels) {
+        const liveIds = await getYuanbaoLiveModelIds(conn);
+        if (liveIds?.length) rawModelIds = liveIds;
       }
 
       // Config-driven live catalog override (e.g. Kiro returns dynamic

@@ -13,6 +13,7 @@ import {
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { parseYuanbaoCookie, yuanbaoModelListHeaders, normalizeYuanbaoModelList } from "open-sse/services/yuanbaoModels.js";
 
 // Probe a webSearch/webFetch provider using its searchConfig/fetchConfig.
 // Returns true if API key is accepted (status !== 401 && !== 403).
@@ -558,6 +559,56 @@ export async function POST(request) {
             } else {
               isValid = true;
             }
+          }
+          break;
+        }
+
+        case "yuanbao-web": {
+          // Cheapest live probe: POST /api/agent/model/list with the cookie pair
+          // (no QIMEI signature needed — measured 200 unsigned). 401/23000 means
+          // the hy_token expired; a 200 with modelList proves the session works.
+          const parsed = parseYuanbaoCookie(apiKey, providerSpecificData || {});
+          if (!parsed.hyUser || !parsed.hyToken) {
+            isValid = false;
+            error = "Format cookie tidak valid. Tempel: hy_user=...; hy_token=... dari yuanbao.tencent.com (F12 -> Application -> Cookies -> .tencent.com).";
+            break;
+          }
+          let effectiveProxy = null;
+          try {
+            effectiveProxy = await resolveConnectionProxyConfig(providerSpecificData);
+          } catch {}
+          const res = await proxyAwareFetch(
+            "https://yuanbao.tencent.com/api/agent/model/list",
+            {
+              method: "POST",
+              headers: yuanbaoModelListHeaders(parsed),
+              body: JSON.stringify({ agentId: parsed.agentId }),
+              signal: AbortSignal.timeout(12000),
+            },
+            effectiveProxy
+          ).catch(() => null);
+          if (!res) {
+            isValid = false;
+            error = "Tidak bisa menghubungi yuanbao.tencent.com";
+            break;
+          }
+          if (res.status === 401 || res.status === 403) {
+            isValid = false;
+            error = "Cookie ditolak (hy_token kedaluwarsa). Login ulang lalu salin ulang hy_user dan hy_token.";
+            break;
+          }
+          if (!res.ok) {
+            isValid = false;
+            error = `Yuanbao HTTP ${res.status}`;
+            break;
+          }
+          const body = await res.json().catch(() => null);
+          const models = normalizeYuanbaoModelList(body);
+          if (models.length === 0) {
+            isValid = false;
+            error = "Yuanbao mengembalikan katalog kosong.";
+          } else {
+            isValid = true;
           }
           break;
         }

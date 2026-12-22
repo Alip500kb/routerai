@@ -32,6 +32,7 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
       case "./opencode-zen.js": return import("./opencode-zen.js");
       case "./grok-cli.js": return import("./grok-cli.js");
       case "./deepseek-web.js": return import("./deepseek-web.js");
+      case "./yuanbao-web.js": return import("./yuanbao-web.js");
       case "./arena-ai.js": return import("./arena-ai.js");
       case "./gemini-web.js": return import("./gemini-web.js");
       case "./kimi-web.js": return import("./kimi-web.js");
@@ -72,6 +73,7 @@ const freepiEntry = {
 const cursorEntry = loadLazy("./cursor.js", "CursorExecutor", "cursor");
 const grokCliEntry = loadLazy("./grok-cli.js", "GrokCliExecutor", "grok-cli");
 const deepseekWebEntry = loadLazy("./deepseek-web.js", "DeepSeekWebExecutor", "deepseek-web");
+const yuanbaoWebEntry = loadLazy("./yuanbao-web.js", "YuanbaoWebExecutor", "yuanbao-web");
 const arenaAiEntry = loadLazy("./arena-ai.js", "ArenaAIExecutor", "arena-ai");
 const geminiWebEntry = loadLazy("./gemini-web.js", "GeminiWebExecutor", "gemini-web");
 const kimiWebEntry = loadLazy("./kimi-web.js", "KimiWebExecutor", "kimi-web");
@@ -112,6 +114,10 @@ const executorFactories = {
   "deepseek-web": deepseekWebEntry,
   dsw: deepseekWebEntry,
   "deepseek-cookie": deepseekWebEntry,
+  "yuanbao-web": yuanbaoWebEntry,
+  ybw: yuanbaoWebEntry,
+  "tencent-yuanbao": yuanbaoWebEntry,
+  "yuanbao-cookie": yuanbaoWebEntry,
   "arena-ai": arenaAiEntry,
   arena: arenaAiEntry,
   lmsys: arenaAiEntry,

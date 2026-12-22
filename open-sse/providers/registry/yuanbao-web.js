@@ -16,18 +16,23 @@ export default {
   },
   category: "webCookie",
   authType: "cookie",
-  authHint: "Paste your session cookie header from yuanbao.tencent.com",
+  authHint:
+    "Paste the yuanbao.tencent.com cookie pair: hy_user=...; hy_token=... (DevTools -> Application -> Cookies -> .tencent.com)",
   transport: {
     baseUrl: "https://yuanbao.tencent.com/api",
     format: "openai",
     authType: "cookie",
     auth: { header: "Cookie", scheme: "raw" },
   },
+  // Seed catalogue. The live list comes from POST /api/agent/model/list
+  // (measured 2026-12-22: hunyuan_gpt_175B_0404 "Hy4", hunyuan_t1 "深度思考",
+  // deep_seek_v3 "DeepSeek", deep_seek "深度思考") through the yuanbao-web live
+  // resolver; these four ids are the same set and double as the offline seed.
   models: [
-    { id: "deepseek-v3", name: "DeepSeek V3 (via Yuanbao)" },
-    { id: "deepseek-r1", name: "DeepSeek R1 (via Yuanbao)" },
-    { id: "hunyuan", name: "Hunyuan (via Yuanbao)" },
-    { id: "hunyuan-t1", name: "Hunyuan T1 (via Yuanbao)" },
+    { id: "hunyuan", name: "Hy4 (via Yuanbao)", upstreamId: "hunyuan_gpt_175B_0404" },
+    { id: "hunyuan-t1", name: "Hunyuan T1 深度思考 (via Yuanbao)", upstreamId: "hunyuan_t1" },
+    { id: "deepseek-v3", name: "DeepSeek (via Yuanbao)", upstreamId: "deep_seek_v3" },
+    { id: "deepseek-r1", name: "DeepSeek 深度思考 (via Yuanbao)", upstreamId: "deep_seek" },
   ],
   passthroughModels: true,
 };
