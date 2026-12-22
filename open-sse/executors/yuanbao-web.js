@@ -46,10 +46,17 @@ import { parseYuanbaoCookie, resolveYuanbaoModels } from "../services/yuanbaoMod
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const YUANBAO_BASE = "https://yuanbao.tencent.com";
-const CREATE_URL = `${YUANBAO_BASE}/api/user/agent/conversation/create`;
-const CLEAR_URL = `${YUANBAO_BASE}/api/user/agent/conversation/v1/clear`;
-const MODEL_LIST_URL = `${YUANBAO_BASE}/api/agent/model/list`;
-const CHAT_URL = (cid) => `${YUANBAO_BASE}/api/chat/${cid}`;
+// A connection may override the origin (providerSpecificData.baseUrl) so a
+// local replica / mock upstream can exercise the full path without touching
+// the real account. Everything else (paths, headers, body) stays identical.
+function baseOf(creds) {
+  const override = typeof creds?.baseUrl === "string" ? creds.baseUrl.trim().replace(/\/$/, "") : "";
+  return override || YUANBAO_BASE;
+}
+const CREATE_URL = (creds) => `${baseOf(creds)}/api/user/agent/conversation/create`;
+const CLEAR_URL = (creds) => `${baseOf(creds)}/api/user/agent/conversation/v1/clear`;
+const MODEL_LIST_URL = (creds) => `${baseOf(creds)}/api/agent/model/list`;
+const CHAT_URL = (cid, creds) => `${baseOf(creds)}/api/chat/${cid}`;
 
 const DEFAULT_AGENT_ID = "naQivTmsDa";
 const DEFAULT_WEB_VERSION = "2.87.2";
@@ -89,6 +96,7 @@ export function extractYuanbaoCredentials(rawValue, providerSpecificData = {}) {
     agentId: parsed.agentId,
     webVersion: parsed.webVersion,
     commitTag: parsed.commitTag,
+    baseUrl: typeof psd.baseUrl === "string" && psd.baseUrl.trim() ? psd.baseUrl.trim() : "",
   };
 }
 
@@ -397,7 +405,7 @@ export async function consumeYuanbaoSSE(stream, onEvent = () => {}, signal = nul
 
 // ---------------------------------------------------------------- HTTP helpers
 
-function errorResult(status, message, body, url = CREATE_URL, code = null) {
+function errorResult(status, message, body, url = "", code = null) {
   return {
     response: new Response(
       JSON.stringify({ error: { message, type: "upstream_error", ...(code ? { code } : {}) } }),
@@ -433,8 +441,8 @@ export class YuanbaoWebExecutor extends BaseExecutor {
       Cookie: cookie,
       "Content-Type": "application/json",
       "User-Agent": CLIENT_UA,
-      Origin: YUANBAO_BASE,
-      Referer: `${YUANBAO_BASE}/chat/${creds.agentId}`,
+      Origin: baseOf(creds),
+      Referer: `${baseOf(creds)}/chat/${creds.agentId}`,
       chat_version: "v1",
       "x-agentid": creds.agentId,
       "x-id": creds.hyUser,
@@ -462,7 +470,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
 
   async createConversation(creds, signal, proxyOptions) {
     const resp = await proxyAwareFetch(
-      CREATE_URL,
+      CREATE_URL(creds),
       {
         method: "POST",
         headers: this.buildHeaders(creds, { signed: true }),
@@ -486,7 +494,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
   async clearConversation(cid, creds, proxyOptions) {
     try {
       await proxyAwareFetch(
-        CLEAR_URL,
+        CLEAR_URL(creds),
         {
           method: "POST",
           headers: this.buildHeaders(creds, { signed: true }),
@@ -547,7 +555,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
     };
     const body = this.buildChatBody({ cid, creds, prompt, modelCfg });
     const resp = await proxyAwareFetch(
-      CHAT_URL(cid),
+      CHAT_URL(cid, creds),
       { method: "POST", headers, body: JSON.stringify(body), signal: signal ?? undefined },
       proxyOptions
     );
@@ -566,7 +574,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
       err.upstreamCode = String(code);
       throw err;
     }
-    log?.info?.("YUANBAO-WEB", `POST ${CHAT_URL(cid)} · prompt ${prompt.length} chars · model ${modelCfg.chatModelId}`);
+    log?.info?.("YUANBAO-WEB", `POST ${CHAT_URL(cid, creds)} · prompt ${prompt.length} chars · model ${modelCfg.chatModelId}`);
     return { resp, body };
   }
 
@@ -854,7 +862,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
             status: 200,
             headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
           }),
-          url: CHAT_URL(cid),
+          url: CHAT_URL(cid, creds),
           headers: reqHeaders,
           transformedBody: reqBody,
         };
@@ -867,7 +875,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
           502,
           `Yuanbao error ${consumed.errorFrame.code}: ${consumed.errorFrame.message}`,
           reqBody,
-          CHAT_URL(cid),
+          CHAT_URL(cid, creds),
           consumed.errorFrame.code
         );
       }
@@ -876,7 +884,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
           403,
           "Yuanbao anonymous session cannot chat; log in and re-copy hy_user/hy_token",
           reqBody,
-          CHAT_URL(cid),
+          CHAT_URL(cid, creds),
           "yuanbao_login_required"
         );
       }
@@ -928,7 +936,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
-          url: CHAT_URL(cid),
+          url: CHAT_URL(cid, creds),
           headers: reqHeaders,
           transformedBody: reqBody,
         };
@@ -960,7 +968,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         ),
-        url: CHAT_URL(cid),
+        url: CHAT_URL(cid, creds),
         headers: reqHeaders,
         transformedBody: reqBody,
       };
@@ -975,7 +983,7 @@ export class YuanbaoWebExecutor extends BaseExecutor {
         status === 401
           ? " (hy_token expired or invalid — re-copy hy_user and hy_token from yuanbao.tencent.com DevTools -> Application -> Cookies)"
           : "";
-      return errorResult(status, `Yuanbao error: ${msg}${hint}`, body, cid ? CHAT_URL(cid) : CREATE_URL);
+      return errorResult(status, `Yuanbao error: ${msg}${hint}`, body, cid ? CHAT_URL(cid, creds) : CREATE_URL(creds));
     } finally {
       if (cid && stream === false) this.clearConversation(cid, creds, proxyOptions).catch(() => {});
     }

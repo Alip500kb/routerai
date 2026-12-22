@@ -44,6 +44,10 @@ export function parseYuanbaoCookie(rawValue, providerSpecificData = {}) {
       if (u) hyUser = u[1].trim();
       if (t) hyToken = t[1].trim();
     }
+    if (!hyUser && !hyToken && raw.includes("=") && !raw.startsWith("{")) {
+      // "hy_user=..; hy_token=.." handled above; a bare cookie header with
+      // other names is not a yuanbao credential.
+    }
     if (!hyToken && !raw.includes("=") && raw.includes(":")) {
       const [u, t] = raw.split(":", 2);
       if (u && t) {
@@ -60,7 +64,13 @@ export function parseYuanbaoCookie(rawValue, providerSpecificData = {}) {
     agentId: agentId || DEFAULT_AGENT_ID,
     webVersion: typeof psd.webVersion === "string" && psd.webVersion ? psd.webVersion : DEFAULT_WEB_VERSION,
     commitTag: typeof psd.commitTag === "string" && psd.commitTag ? psd.commitTag : DEFAULT_COMMIT_TAG,
+    baseUrl: typeof psd.baseUrl === "string" && psd.baseUrl.trim() ? psd.baseUrl.trim() : "",
   };
+}
+
+export function yuanbaoBase(creds) {
+  const override = typeof creds?.baseUrl === "string" ? creds.baseUrl.trim().replace(/\/$/, "") : "";
+  return override || YUANBAO_BASE;
 }
 
 export function yuanbaoModelListHeaders(creds) {
@@ -68,8 +78,8 @@ export function yuanbaoModelListHeaders(creds) {
     Cookie: `hy_source=web; hy_user=${creds.hyUser}; hy_token=${creds.hyToken}`,
     "Content-Type": "application/json",
     "User-Agent": CLIENT_UA,
-    Origin: YUANBAO_BASE,
-    Referer: `${YUANBAO_BASE}/chat/${creds.agentId}`,
+    Origin: yuanbaoBase(creds),
+    Referer: `${yuanbaoBase(creds)}/chat/${creds.agentId}`,
     chat_version: "v1",
     "x-agentid": creds.agentId,
     "x-id": creds.hyUser,
@@ -139,7 +149,7 @@ export async function resolveYuanbaoModels(connection, { signal = null, timeoutM
       })()
     : controller.signal;
   try {
-    const resp = await fetch(MODEL_LIST_URL, {
+    const resp = await fetch(`${yuanbaoBase(creds)}/api/agent/model/list`, {
       method: "POST",
       headers: yuanbaoModelListHeaders(creds),
       body: JSON.stringify({ agentId: creds.agentId }),
