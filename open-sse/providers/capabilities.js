@@ -318,6 +318,26 @@ export const PROVIDER_CAPABILITIES = {
     deep_seek_v3: { vision: false, reasoning: false, tools: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 32000 },
     deep_seek: { vision: false, reasoning: true, tools: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000, maxOutput: 32000 },
   },
+  // Yiaho Web (www.yiaho.com, keyless MWAI chatbot). Text-only: the MWAI submit
+  // answers a plain reply string, no reasoning channel and no images. Tool
+  // calling is real — bridged through deepseekWebToolBridge (measured: the bot
+  // emits <tool>{...}</tool> and the executor parses it into tool_calls).
+  // contextWindow is the local prompt budget, not an upstream limit: verify with
+  // a long prompt before trusting it.
+  "yiaho-web": {
+    deepseek: { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "gpt-6-luna": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "gpt-5-6": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "chatgpt-5-agi": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "grok-4": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+  },
+  yhw: {
+    deepseek: { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "gpt-6-luna": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "gpt-5-6": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "chatgpt-5-agi": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+    "grok-4": { vision: false, reasoning: false, tools: true, contextWindow: 128000, maxOutput: 32000 },
+  },
   // DeepAI's chat endpoint is text-only form-encoded prose: no vision, no
   // grounding/search, no reasoning channel. Tool calling is real (bridged by the
   // executor), so tools stays true.

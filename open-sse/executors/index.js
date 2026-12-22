@@ -55,6 +55,7 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
       case "./kilo-free.js": return import("./kilo-free.js");
       case "./blockrun.js": return import("./blockrun.js");
       case "./deepai.js": return import("./deepai.js");
+      case "./yiaho-web.js": return import("./yiaho-web.js");
       default: throw new Error(`Unknown executor module: ${file}`);
     }
   },
@@ -87,6 +88,7 @@ const kiloFreeEntry = loadLazy("./kilo-free.js", "KiloFreeExecutor", "kilo-free"
 // staggered upstream attempts; deepai mints its api-key per request.
 const blockrunEntry = loadLazy("./blockrun.js", "BlockRunExecutor", "blockrun");
 const deepaiEntry = loadLazy("./deepai.js", "DeepAIExecutor", "deepai");
+const yiahoWebEntry = loadLazy("./yiaho-web.js", "YiahoWebExecutor", "yiaho-web");
 
 const executorFactories = {
   antigravity: loadLazy("./antigravity.js", "AntigravityExecutor", "antigravity"),
@@ -161,6 +163,9 @@ const executorFactories = {
   brn: blockrunEntry,
   deepai: deepaiEntry,
   dai: deepaiEntry,
+  "yiaho-web": yiahoWebEntry,
+  yhw: yiahoWebEntry,
+  yiaho: yiahoWebEntry,
   kf: kiloFreeEntry,
 };
 

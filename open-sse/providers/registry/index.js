@@ -154,6 +154,7 @@ import p162 from "./blockrun.js";
 import p163 from "./deepai.js";
 import p164 from "./grexlabs.js";
 import p165 from "./adcode.js";
+import p166 from "./yiaho-web.js";
 
 export default [
   p0,
@@ -311,4 +312,5 @@ export default [
   p163,
   p164,
   p165,
+  p166,
 ];
