@@ -26,6 +26,8 @@ import {
 } from "./deepseekWebVision.js";
 import { parseDataUri, fetchImageAsBase64 } from "../translator/concerns/image.js";
 
+export { probeDeepSeekAccount, DeepSeekPatchReader } from "./deepseekWebProtocol.js";
+
 const DEEPSEEK_WEB_BASE = "https://chat.deepseek.com";
 const DEEPSEEK_API_BASE = `${DEEPSEEK_WEB_BASE}/api`;
 const COMPLETION_URL = `${DEEPSEEK_API_BASE}/v0/chat/completion`;

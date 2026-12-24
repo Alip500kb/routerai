@@ -31,6 +31,7 @@ import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
+import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 
@@ -66,6 +67,7 @@ function resolveQoderLiveModels(conn, provider) {
 }
 
 const LIVE_MODEL_RESOLVERS = {
+  minimax: (conn) => resolveMiniMaxModels(conn),
   kiro: async (conn) => {
     const result = await resolveKiroModels({
       accessToken: conn.accessToken,

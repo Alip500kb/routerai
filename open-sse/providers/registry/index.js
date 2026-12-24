@@ -144,17 +144,19 @@ import p149 from "./dothoosh.js";
 import p154 from "./zcode.js";
 import p155 from "./ovh.js";
 import p156 from "./freepi.js";
-import p157 from "./venice.js";
 import p158 from "./aws-quick.js";
 import p159 from "./jetbrains.js";
 import p160 from "./gptme.js";
 import p161 from "./kilo-free.js";
-// Keyless lane: no account row, no API key. See registry/blockrun.js + registry/deepai.js
-import p162 from "./blockrun.js";
-import p163 from "./deepai.js";
-import p164 from "./grexlabs.js";
+import p162 from "./desearch.js";
+import p163 from "./google-ai-plan.js";
+import p164 from "./chatgpt.js";
 import p165 from "./adcode.js";
-import p166 from "./yiaho-web.js";
+// Keyless lane: no account row, no API key. See registry/blockrun.js + registry/deepai.js
+import p166 from "./blockrun.js";
+import p167 from "./deepai.js";
+import p168 from "./grexlabs.js";
+import p169 from "./yiaho-web.js";
 
 export default [
   p0,
@@ -303,7 +305,6 @@ export default [
   p154,
   p155,
   p156,
-  p157,
   p158,
   p159,
   p160,
@@ -313,4 +314,7 @@ export default [
   p164,
   p165,
   p166,
+  p167,
+  p168,
+  p169,
 ];

@@ -17,14 +17,19 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
     switch (file) {
       case "./antigravity.js": return import("./antigravity.js");
       case "./azure.js": return import("./azure.js");
+      case "./claude.js": return import("./claude.js");
       case "./gemini-cli.js": return import("./gemini-cli.js");
+      case "./google-ai-plan.js": return import("./google-ai-plan.js");
+      case "./mistral.js": return import("./mistral.js");
       case "./github.js": return import("./github.js");
       case "./iflow.js": return import("./iflow.js");
       case "./qoder.js": return import("./qoder.js");
       case "./minimax-code.js": return import("./minimax-code.js");
       case "./kiro.js": return import("./kiro.js");
       case "./kimchi.js": return import("./kimchi.js");
+      case "./kimi.js": return import("./kimi.js");
       case "./codex.js": return import("./codex.js");
+      case "./chatgpt.js": return import("./chatgpt.js");
       case "./cursor.js": return import("./cursor.js");
       case "./vertex.js": return import("./vertex.js");
       case "./opencode.js": return import("./opencode.js");
@@ -36,6 +41,7 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
       case "./arena-ai.js": return import("./arena-ai.js");
       case "./gemini-web.js": return import("./gemini-web.js");
       case "./kimi-web.js": return import("./kimi-web.js");
+      case "./chatgpt-web.js": return import("./chatgpt-web.js");
       case "./ollama-local.js": return import("./ollama-local.js");
       case "./commandcode.js": return import("./commandcode.js");
       case "./xiaomi-tokenplan.js": return import("./xiaomi-tokenplan.js");
@@ -71,6 +77,7 @@ const freepiEntry = {
   syncCreate: () => new FreePiExecutor(),
 };
 
+const chatgptEntry = loadLazy("./chatgpt.js", "ChatGptExecutor", "chatgpt");
 const cursorEntry = loadLazy("./cursor.js", "CursorExecutor", "cursor");
 const grokCliEntry = loadLazy("./grok-cli.js", "GrokCliExecutor", "grok-cli");
 const deepseekWebEntry = loadLazy("./deepseek-web.js", "DeepSeekWebExecutor", "deepseek-web");
@@ -78,6 +85,7 @@ const yuanbaoWebEntry = loadLazy("./yuanbao-web.js", "YuanbaoWebExecutor", "yuan
 const arenaAiEntry = loadLazy("./arena-ai.js", "ArenaAIExecutor", "arena-ai");
 const geminiWebEntry = loadLazy("./gemini-web.js", "GeminiWebExecutor", "gemini-web");
 const kimiWebEntry = loadLazy("./kimi-web.js", "KimiWebExecutor", "kimi-web");
+const chatgptWebEntry = loadLazy("./chatgpt-web.js", "ChatGptWebExecutor", "chatgpt-web");
 const adcodeEntry = loadLazy("./adcode.js", "AdcodeExecutor", "adcode");
 const veniceEntry = loadLazy("./venice.js", "VeniceExecutor", "venice");
 const awsQuickEntry = loadLazy("./aws-quick.js", "AwsQuickExecutor", "aws-quick");
@@ -93,7 +101,10 @@ const yiahoWebEntry = loadLazy("./yiaho-web.js", "YiahoWebExecutor", "yiaho-web"
 const executorFactories = {
   antigravity: loadLazy("./antigravity.js", "AntigravityExecutor", "antigravity"),
   azure: loadLazy("./azure.js", "AzureExecutor", "azure"),
+  claude: loadLazy("./claude.js", "ClaudeExecutor", "claude"),
   "gemini-cli": loadLazy("./gemini-cli.js", "GeminiCLIExecutor", "gemini-cli"),
+  "google-ai-plan": loadLazy("./google-ai-plan.js", "GoogleAiPlanExecutor", "google-ai-plan"),
+  mistral: loadLazy("./mistral.js", "MistralExecutor", "mistral"),
   github: loadLazy("./github.js", "GithubExecutor", "github"),
   iflow: loadLazy("./iflow.js", "IFlowExecutor", "iflow"),
   qoder: loadLazy("./qoder.js", "QoderExecutor", "qoder"),
@@ -102,7 +113,12 @@ const executorFactories = {
   "minimax-code-global": loadLazy("./minimax-code.js", "MinimaxCodeExecutor", "minimax-code-global", ["minimax-code-global"]),
   kiro: loadLazy("./kiro.js", "KiroExecutor", "kiro"),
   kimchi: loadLazy("./kimchi.js", "KimchiExecutor", "kimchi"),
+  kimi: loadLazy("./kimi.js", "KimiExecutor", "kimi"),
   codex: loadLazy("./codex.js", "CodexExecutor", "codex"),
+  chatgpt: chatgptEntry,
+  cgt: chatgptEntry,
+  "chatgpt-plan": chatgptEntry,
+  siwc: chatgptEntry,
   cursor: cursorEntry,
   cu: cursorEntry, // Alias for cursor
   vertex: loadLazy("./vertex.js", "VertexExecutor", "vertex", ["vertex"]),
@@ -130,6 +146,9 @@ const executorFactories = {
   "kimi-web": kimiWebEntry,
   kweb: kimiWebEntry,
   "kimi-cookie": kimiWebEntry,
+  "chatgpt-web": chatgptWebEntry,
+  cgw: chatgptWebEntry,
+  "chatgpt-cookie": chatgptWebEntry,
   "ollama-local": loadLazy("./ollama-local.js", "OllamaLocalExecutor", "ollama-local"),
   commandcode: loadLazy("./commandcode.js", "CommandCodeExecutor", "commandcode"),
   "xiaomi-tokenplan": loadLazy("./xiaomi-tokenplan.js", "XiaomiTokenplanExecutor", "xiaomi-tokenplan"),

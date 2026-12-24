@@ -3,7 +3,7 @@ import { deleteApiKey, getApiKeyById, getApiKeys, updateApiKey } from "@/lib/loc
 import { getSessionContext, DEFAULT_PERMISSIONS } from "@/lib/auth/dashboardPermissions";
 import { parseAllowedModels, matchesAllowedModels } from "@/lib/db/repos/apiKeysRepo";
 import { bumpVersion } from "@/lib/auth/sessionVersions";
-import { validateKeyName } from "@/shared/utils/keyName.js";
+import { validateKeyName, validateKeyNote } from "@/shared/utils/keyName.js";
 import { audit } from "@/lib/auth/auditLog";
 
 // GET /api/keys/[id] - Get single key
@@ -72,6 +72,13 @@ export async function PUT(request, { params }) {
     const updateData = {};
     if (isActive !== undefined) updateData.isActive = isActive;
     if (trimmedName !== undefined) updateData.name = trimmedName;
+    if (body.note !== undefined) {
+      const checkedNote = validateKeyNote(body.note);
+      if (!checkedNote.ok) {
+        return NextResponse.json({ error: checkedNote.error }, { status: 400 });
+      }
+      updateData.note = checkedNote.value;
+    }
     if (body.usedTokens !== undefined) updateData.usedTokens = Number(body.usedTokens);
     if (body.lastResetAt !== undefined) updateData.lastResetAt = body.lastResetAt;
     if (body.systemPrompt !== undefined) updateData.systemPrompt = body.systemPrompt;

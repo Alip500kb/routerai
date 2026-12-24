@@ -7,6 +7,7 @@ import { invalidateApiKeyValidationCache } from "./repos/apiKeysRepo.js";
 import { invalidateConnectionSnapshot } from "./repos/connectionsRepo.js";
 import { invalidateUsageCaches } from "./repos/usageRepo.js";
 import { normalizeAutoBackupConfig } from "./repos/autoBackupRepo.js";
+import { buildNineRouterKeyCompatFields, normalizeImportedApiKey } from "./helpers/apiKeyCompat.js";
 
 const CONNECTION_CREDENTIAL_FIELDS = ["apiKey", "accessToken", "refreshToken"];
 
@@ -192,6 +193,7 @@ export async function exportDb(options = null, exportOpts = null) {
       id: r.id,
       key: r.key,
       name: r.name,
+      note: r.note || null,
       machineId: r.machineId,
       isActive: r.isActive === 1,
       createdAt: r.createdAt,
@@ -207,6 +209,7 @@ export async function exportDb(options = null, exportOpts = null) {
       systemPrompt: r.systemPrompt || "",
       permissions: r.permissions || "",
       createdBy: r.createdBy || "",
+      ...buildNineRouterKeyCompatFields(r),
     }));
   }
   if (isIncluded("combos")) {
@@ -312,7 +315,7 @@ function importAutoBackupSection(db, autoBackup) {
   return failedFields;
 }
 
-function logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields) {
+function logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields, skippedUsdLimits = 0) {
   if (unrecoverableConnections > 0) {
     console.warn(
       `[CredentialVault] ${unrecoverableConnections} imported connection(s) could not be decrypted (machine ID mismatch) and were marked needs_reauth.`
@@ -321,6 +324,11 @@ function logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFiel
   if (unrecoverableAutoBackupFields.length > 0) {
     console.warn(
       `[CredentialVault] imported autoBackup field(s) [${unrecoverableAutoBackupFields.join(", ")}] could not be decrypted (machine ID mismatch).`
+    );
+  }
+  if (skippedUsdLimits > 0) {
+    console.warn(
+      `[DB][import] ${skippedUsdLimits} imported API key(s) used a 9router USD limit, which has no per-key USD quota column in XRouter and was skipped.`
     );
   }
 }
@@ -339,6 +347,7 @@ export async function importDb(payload) {
 
   let unrecoverableConnections = 0;
   let unrecoverableAutoBackupFields = [];
+  let skippedUsdLimits = 0;
 
   db.transaction(() => {
     // Selectively wipe and restore only sections present in payload (allows partial backups & backward compatibility)
@@ -386,41 +395,12 @@ export async function importDb(payload) {
       db.run(`DELETE FROM apiKeys`);
       for (const k of payload.apiKeys || []) {
         const prev = existingApiKeys[k.id] || {};
-        const tokenLimit = k.tokenLimit !== undefined ? Number(k.tokenLimit) : (prev.tokenLimit !== undefined ? Number(prev.tokenLimit) : 0);
-        const usedTokens = k.usedTokens !== undefined ? Number(k.usedTokens) : (prev.usedTokens !== undefined ? Number(prev.usedTokens) : 0);
-        const resetInterval = k.resetInterval !== undefined ? k.resetInterval : (prev.resetInterval || "never");
-        const lastResetAt = k.lastResetAt !== undefined ? k.lastResetAt : (prev.lastResetAt || null);
-        const allowedModels = k.allowedModels !== undefined ? k.allowedModels : (prev.allowedModels || "*");
-        const rpmLimit = k.rpmLimit !== undefined ? Number(k.rpmLimit) : (prev.rpmLimit !== undefined ? Number(prev.rpmLimit) : 0);
-        const tpmLimit = k.tpmLimit !== undefined ? Number(k.tpmLimit) : (prev.tpmLimit !== undefined ? Number(prev.tpmLimit) : 0);
-        const ipWhitelist = k.ipWhitelist !== undefined ? k.ipWhitelist : (prev.ipWhitelist || "");
-        const expiresAt = k.expiresAt !== undefined ? k.expiresAt : (prev.expiresAt || null);
-        const systemPrompt = k.systemPrompt !== undefined ? k.systemPrompt : (prev.systemPrompt || "");
-        const permissions = k.permissions !== undefined ? k.permissions : (prev.permissions || "");
-        const createdBy = k.createdBy !== undefined ? k.createdBy : (prev.createdBy || "");
+        const normalized = normalizeImportedApiKey(k, prev);
+        if (normalized.skippedUsdLimit) skippedUsdLimits++;
 
         db.run(
-          `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, tokenLimit, usedTokens, resetInterval, lastResetAt, allowedModels, rpmLimit, tpmLimit, ipWhitelist, expiresAt, systemPrompt, permissions, createdBy) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            k.id,
-            k.key,
-            k.name || null,
-            k.machineId || null,
-            k.isActive === false ? 0 : 1,
-            k.createdAt || new Date().toISOString(),
-            tokenLimit,
-            usedTokens,
-            resetInterval,
-            lastResetAt,
-            allowedModels,
-            rpmLimit,
-            tpmLimit,
-            ipWhitelist,
-            expiresAt,
-            systemPrompt,
-            permissions,
-            createdBy,
-          ]
+          `INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, tokenLimit, usedTokens, resetInterval, lastResetAt, allowedModels, rpmLimit, tpmLimit, ipWhitelist, expiresAt, systemPrompt, permissions, createdBy) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          normalized.row
         );
       }
       invalidateApiKeyValidationCache();
@@ -525,7 +505,7 @@ export async function importDb(payload) {
     invalidateUsageCaches();
   }
 
-  logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields);
+  logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields, skippedUsdLimits);
 
   return await exportDb(null, { warnUnrecoverable: false });
 }
@@ -600,6 +580,7 @@ export async function importDbProgressive(payload, onProgress) {
 
   let unrecoverableConnections = 0;
   let unrecoverableAutoBackupFields = [];
+  let skippedUsdLimits = 0;
 
   if (has("providerConnections") || has("providerNodes") || has("proxyPools")) {
     db.transaction(() => {
@@ -648,44 +629,16 @@ export async function importDbProgressive(payload, onProgress) {
       db.run(`DELETE FROM apiKeys`);
       for (const k of payload.apiKeys || []) {
         const prev = existingApiKeys[k.id] || {};
-        const tokenLimit = k.tokenLimit !== undefined ? Number(k.tokenLimit) : (prev.tokenLimit !== undefined ? Number(prev.tokenLimit) : 0);
-        const usedTokens = k.usedTokens !== undefined ? Number(k.usedTokens) : (prev.usedTokens !== undefined ? Number(prev.usedTokens) : 0);
-        const resetInterval = k.resetInterval !== undefined ? k.resetInterval : (prev.resetInterval || "never");
-        const lastResetAt = k.lastResetAt !== undefined ? k.lastResetAt : (prev.lastResetAt || null);
-        const allowedModels = k.allowedModels !== undefined ? k.allowedModels : (prev.allowedModels || "*");
-        const rpmLimit = k.rpmLimit !== undefined ? Number(k.rpmLimit) : (prev.rpmLimit !== undefined ? Number(prev.rpmLimit) : 0);
-        const tpmLimit = k.tpmLimit !== undefined ? Number(k.tpmLimit) : (prev.tpmLimit !== undefined ? Number(prev.tpmLimit) : 0);
-        const ipWhitelist = k.ipWhitelist !== undefined ? k.ipWhitelist : (prev.ipWhitelist || "");
-        const expiresAt = k.expiresAt !== undefined ? k.expiresAt : (prev.expiresAt || null);
-        const systemPrompt = k.systemPrompt !== undefined ? k.systemPrompt : (prev.systemPrompt || "");
-        const permissions = k.permissions !== undefined ? k.permissions : (prev.permissions || "");
-        const createdBy = k.createdBy !== undefined ? k.createdBy : (prev.createdBy || "");
+        const normalized = normalizeImportedApiKey(k, prev);
+        if (normalized.skippedUsdLimit) skippedUsdLimits++;
 
         db.run(
-          `INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt, tokenLimit, usedTokens, resetInterval, lastResetAt, allowedModels, rpmLimit, tpmLimit, ipWhitelist, expiresAt, systemPrompt, permissions, createdBy) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            k.id,
-            k.key,
-            k.name || null,
-            k.machineId || null,
-            k.isActive === false ? 0 : 1,
-            k.createdAt || new Date().toISOString(),
-            tokenLimit,
-            usedTokens,
-            resetInterval,
-            lastResetAt,
-            allowedModels,
-            rpmLimit,
-            tpmLimit,
-            ipWhitelist,
-            expiresAt,
-            systemPrompt,
-            permissions,
-            createdBy,
-          ]
+          `INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, tokenLimit, usedTokens, resetInterval, lastResetAt, allowedModels, rpmLimit, tpmLimit, ipWhitelist, expiresAt, systemPrompt, permissions, createdBy) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          normalized.row
         );
       }
     });
+    invalidateApiKeyValidationCache();
     await finishStage("apiKeys", stages.findIndex(([name]) => name === "apiKeys"));
   }
 
@@ -801,7 +754,7 @@ export async function importDbProgressive(payload, onProgress) {
     await finishStage("autoBackup", stages.findIndex(([name]) => name === "autoBackup"));
   }
 
-  logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields);
+  logImportWarnings(unrecoverableConnections, unrecoverableAutoBackupFields, skippedUsdLimits);
 
   return await exportDb(null, { warnUnrecoverable: false });
 }

@@ -124,6 +124,11 @@ export function createSSEStream(options = {}) {
   let accumulatedContent = "";
   let accumulatedThinking = "";
   let hasToolCalls = false;
+  let upstreamError = null;
+  // Track the first seen tool_call ID per index so continuation argument chunks
+  // (which SGLang/vLLM emit with id:null, name:null, type:"function") never get
+  // stamped with a rotating synthetic ID mid-stream.
+  const streamToolCallIds = new Map();
   let ttftAt = null;
   let sseLineCount = 0;
   let sseEmittedCount = 0;
@@ -160,7 +165,8 @@ export function createSSEStream(options = {}) {
       onStreamComplete({
         content: accumulatedContent,
         thinking: accumulatedThinking,
-        hasToolCalls
+        hasToolCalls,
+        ...(upstreamError ? { upstreamError } : {}),
       }, finalUsage, ttftAt);
     }
   };
@@ -243,9 +249,23 @@ export function createSSEStream(options = {}) {
                       // Fix missing tool-call ID & restore valid tool call shape for client SDKs (PR #4992 / #4986)
                       choice.delta.tool_calls.forEach((tc, idx) => {
                         if (tc && typeof tc === "object") {
-                          if (!tc.id && (tc.function?.name || tc.type === "function")) {
-                            tc.id = `call_${Date.now().toString(36)}_${idx}`;
+                          const tcIndex = tc.index ?? idx;
+                          if (tc.id) {
+                            streamToolCallIds.set(tcIndex, tc.id);
+                          } else if (tc.function?.name || (!streamToolCallIds.has(tcIndex) && tc.type === "function")) {
+                            const synthId = `call_${Date.now().toString(36)}_${tcIndex}`;
+                            tc.id = synthId;
+                            streamToolCallIds.set(tcIndex, synthId);
                             fieldsInjected = true;
+                          } else if (streamToolCallIds.has(tcIndex)) {
+                            if (tc.id === null) {
+                              delete tc.id;
+                              fieldsInjected = true;
+                            }
+                            if (tc.function && tc.function.name === null) {
+                              delete tc.function.name;
+                              fieldsInjected = true;
+                            }
                           }
                           // Normalize tool name from internal suffixes if any
                           if (tc.function?.name && typeof tc.function.name === "string" && tc.function.name.endsWith("_client")) {
@@ -270,6 +290,12 @@ export function createSSEStream(options = {}) {
 
               if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
                 continue;
+              }
+
+              if (parsed.error && !upstreamError) {
+                upstreamError = typeof parsed.error === "string"
+                  ? parsed.error
+                  : parsed.error?.message || parsed.error?.code || JSON.stringify(parsed.error);
               }
 
               const delta = parsed.choices?.[0]?.delta;
@@ -529,7 +555,7 @@ export function createSSEStream(options = {}) {
           //   data: [DONE]\n\n
           // Without it they can hang until timeout and trigger failover.
           // Gemini-family clients (Antigravity, Vertex, Gemini) reject this sentinel with 400 syntax errors.
-          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex";
+          const isGeminiFamily = provider === "antigravity" || provider === "gemini" || provider === "vertex" || provider === "google-ai-plan";
           if (!streamDoneSent && !isGeminiFamily) {
             const doneOutput = "data: [DONE]\n\n";
             reqLogger?.appendConvertedChunk?.(doneOutput);

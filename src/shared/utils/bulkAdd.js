@@ -56,6 +56,38 @@ function parseLine(line, opts = {}) {
 }
 
 /**
+ * Smallest free "<base> <n>" not present in `used` (lowercased names).
+ * @param {string} base
+ * @param {Set<string>} used
+ * @returns {string}
+ */
+function nextFreeName(base, used, nextIndexByBase = null) {
+  const baseKey = base.toLowerCase();
+  let idx = nextIndexByBase?.get(baseKey) || 1;
+  for (;;) {
+    const name = `${base} ${idx}`;
+    idx += 1;
+    if (!used.has(name.toLowerCase())) {
+      if (nextIndexByBase) nextIndexByBase.set(baseKey, idx);
+      return name;
+    }
+  }
+}
+
+/**
+ * Default connection name for a single add, based on the provider name and
+ * the indexes already used by saved connections (same rule as bulk add).
+ * @param {string} base provider display name
+ * @param {string[]|null|undefined} existingNames
+ * @returns {string}
+ */
+export function nextConnectionName(base, existingNames) {
+  const safeExisting = Array.isArray(existingNames) ? existingNames : [];
+  const used = new Set(safeExisting.map((n) => (typeof n === "string" ? n.toLowerCase() : "")));
+  return nextFreeName(base?.trim() || "Key", used);
+}
+
+/**
  * Plan a bulk add: parse lines, assign collision-free "<base> <n>" names.
  *
  * @param {string[]} lines raw paste lines
@@ -70,7 +102,7 @@ export function planBulkAdd(lines, existingNames, opts = {}) {
   const used = new Set(safeExisting.map((n) => (typeof n === "string" ? n.toLowerCase() : "")));
 
   const out = [];
-  let autoKeyIdx = 0;
+  const nextIndexByBase = new Map();
   for (const raw of lines) {
     const line = typeof raw === "string" ? raw.trim() : "";
     if (!line) continue;
@@ -80,25 +112,9 @@ export function planBulkAdd(lines, existingNames, opts = {}) {
 
     const base = parsed.baseName;
 
-    // Key-only lines: number immediately ("Key 1", "Key 2", ...) without a
-    // collision scan — the gap-fill loop below is skipped entirely. This keeps
-    // huge pastes (500+ keys) at O(1) per line instead of O(existing) scans.
-    if (base === "Key" && !isCloudflareAi) {
-      autoKeyIdx += 1;
-      const entry = { name: `Key ${autoKeyIdx}`, apiKey: parsed.apiKey, skipped: false };
-      out.push(entry);
-      continue;
-    }
-
-    // Gap-fill from 1: smallest free "<base> <n>" not in `used`.
-    // O(batch * existing) — fine for bulk add (tens to low hundreds of keys).
-    let idx = 1;
-    let name;
-    for (;;) {
-      name = `${base} ${idx}`;
-      if (!used.has(name.toLowerCase())) break;
-      idx += 1;
-    }
+    // Amortized O(1) per line via per-base cursor while always gap-filling
+    // around existingNames so bulk import never overwrites existing "Key N" rows.
+    const name = nextFreeName(base, used, nextIndexByBase);
     used.add(name.toLowerCase());
 
     const entry = { name, apiKey: parsed.apiKey, skipped: false };

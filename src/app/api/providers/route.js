@@ -7,8 +7,8 @@ import {
   getProxyPoolById,
 } from "@/models";
 import { APIKEY_PROVIDERS } from "@/shared/constants/config";
-import { AI_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providers";
-import { normalizeProviderId, normalizeProviderSpecificData } from "@/lib/providerNormalization";
+import { AI_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, resolveProviderId, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider } from "@/shared/constants/providers";
+import { normalizeProviderId, normalizeProviderSpecificData, sanitizeConnectionResponse } from "@/lib/providerNormalization";
 
 export const dynamic = "force-dynamic";
 
@@ -66,14 +66,7 @@ export async function GET() {
       const name = isCompatible
         ? (c.name || nodeNameMap[c.provider] || c.providerSpecificData?.nodeName || c.provider)
         : c.name;
-      return {
-        ...c,
-        name,
-        apiKey: undefined,
-        accessToken: undefined,
-        refreshToken: undefined,
-        idToken: undefined,
-      };
+      return sanitizeConnectionResponse(c, { name });
     });
 
     return NextResponse.json({ connections: safeConnections });
@@ -87,7 +80,7 @@ export async function GET() {
 export async function POST(request) {
   try {
     const body = await request.json();
-    const provider = normalizeProviderId(body.provider);
+    const provider = resolveProviderId(normalizeProviderId(body.provider));
     let { apiKey, name, displayName, priority, globalPriority, defaultModel, testStatus } = body;
     let autoSpecificData = {};
 
@@ -106,7 +99,9 @@ export async function POST(request) {
     const isWebCookieProvider = !!WEB_COOKIE_PROVIDERS[provider];
     // Dual-auth providers (e.g. codebuddy-cn, xai) live under category "oauth" but also
     // accept an API key via authModes — they aren't in APIKEY_PROVIDERS, so allow them here.
-    const supportsApiKeyMode = !!AI_PROVIDERS[provider]?.authModes?.includes("apikey");
+    const supportsApiKeyMode =
+      !!AI_PROVIDERS[provider]?.authModes?.includes("apikey") ||
+      AI_PROVIDERS[provider]?.authType === "apikey";
     const isValidProvider = APIKEY_PROVIDERS[provider] ||
       FREE_TIER_PROVIDERS[provider] ||
       supportsApiKeyMode ||
@@ -136,6 +131,7 @@ export async function POST(request) {
         return NextResponse.json({ error: "OpenAI Compatible node not found" }, { status: 404 });
       }
       providerSpecificData = {
+        ...(providerSpecificData || {}),
         prefix: node.prefix,
         apiType: node.apiType,
         baseUrl: node.baseUrl,
@@ -147,6 +143,7 @@ export async function POST(request) {
         return NextResponse.json({ error: "Anthropic Compatible node not found" }, { status: 404 });
       }
       providerSpecificData = {
+        ...(providerSpecificData || {}),
         prefix: node.prefix,
         baseUrl: node.baseUrl,
         nodeName: node.name,
@@ -157,6 +154,7 @@ export async function POST(request) {
         return NextResponse.json({ error: "Custom Embedding node not found" }, { status: 404 });
       }
       providerSpecificData = {
+        ...(providerSpecificData || {}),
         prefix: node.prefix,
         baseUrl: node.baseUrl,
         nodeName: node.name,
@@ -189,15 +187,15 @@ export async function POST(request) {
       // POST with an id is an explicit edit of that connection; without one, a
       // name collision is refused rather than silently overwriting a key. #4311
       allowOverwrite: body.id ? true : (body.allowOverwrite === true || body.overwrite === true),
+      rejectDuplicateKey: body.rejectDuplicateKey === true,
     });
 
     // Hide sensitive fields
-    const result = { ...newConnection };
-    delete result.apiKey;
+    const result = sanitizeConnectionResponse(newConnection);
 
     return NextResponse.json({ connection: result }, { status: 201 });
   } catch (error) {
-    if (error?.code === "PROVIDER_NAME_CONFLICT") {
+    if (error?.code === "PROVIDER_NAME_CONFLICT" || error?.code === "PROVIDER_KEY_DUPLICATE") {
       return NextResponse.json(
         { error: error.message, code: error.code, existingId: error.existingId, existingName: error.existingName },
         { status: 409 }

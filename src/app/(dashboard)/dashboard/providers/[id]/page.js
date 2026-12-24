@@ -41,7 +41,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const RECONNECT_UNSUPPORTED_PROVIDERS = new Set(["kiro", "cursor", "zed", "gitlab", "codex", "xai", "trae", "windsurf", "xiaomi-mimo", "aws-quick", "adcode"]);
+const RECONNECT_UNSUPPORTED_PROVIDERS = new Set(["kiro", "cursor", "zed", "gitlab", "codex", "xai", "trae", "windsurf", "xiaomi-mimo", "aws-quick"]);
 
 export default function ProviderDetailPage() {
   const params = useParams();
@@ -53,6 +53,7 @@ export default function ProviderDetailPage() {
   const isFreePiStrategyPage = resolveProviderId(providerId) === "freepi";
   const { getCaps } = useModelCaps();
   const [connections, setConnections] = useState([]);
+  const lockFreePiStrategy = isFreePiStrategyPage && (connections.length === 0 || connections.some((c) => c.authType !== "apikey"));
   const [loading, setLoading] = useState(true);
   const [providerNode, setProviderNode] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
@@ -189,7 +190,7 @@ export default function ProviderDetailPage() {
   const supportsReconnect = isOAuth && !RECONNECT_UNSUPPORTED_PROVIDERS.has(providerId);
   const isFreeNoAuth = !!(FREE_PROVIDERS[providerId]?.noAuth || AI_PROVIDERS[providerId]?.noAuth);
   const staticModels = getModelsByProviderId(providerId);
-  const models = (providerId === "cursor" || providerId === "zed" || providerId === "antigravity") && liveModels.length > 0
+  const models = (providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web") && liveModels.length > 0
     ? liveModels
     : staticModels;
   const providerAlias = getProviderAlias(providerId);
@@ -202,6 +203,7 @@ export default function ProviderDetailPage() {
     providerId === "xai" ? "Grok Build OAuth"
     : providerId === "grok-cli" ? "Grok CLI Device Login"
     : providerId === "kimi" ? "Kimi Coding OAuth"
+    : (providerId === "opencode-go" || providerId === "opencode-zen") ? "OpenCode Console Sign-in"
     : providerId === "xiaomi-mimo" ? "MiMo Account Login"
     : providerId === "adcode" ? "Connect ADCode Account"
     : "OAuth";
@@ -362,7 +364,10 @@ export default function ProviderDetailPage() {
       const proxyPoolsData = await proxyPoolsRes.json();
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
       if (connectionsRes.ok) {
-        const filtered = (connectionsData.connections || []).filter(c => c.provider === providerId);
+        const canonicalProvider = resolveProviderId(providerId);
+        const filtered = (connectionsData.connections || []).filter(
+          (c) => c.provider === providerId || c.provider === canonicalProvider
+        );
         setConnections(filtered);
       }
       if (proxyPoolsRes.ok) {
@@ -543,7 +548,7 @@ export default function ProviderDetailPage() {
   // connection list changes - no polling, no loop.
   // Cursor path is statement-identical to before; zed adds error surfacing.
   useEffect(() => {
-    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "antigravity";
+    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web";
     if (!isLiveCatalog) {
       setLiveModels([]);
       return;
@@ -915,6 +920,7 @@ export default function ProviderDetailPage() {
     // MiMo authenticates through its own modal — close it too, otherwise it
     // stays on screen over the refreshed connection list.
     setShowXiaomiMimoModal(false);
+    setShowAdcodeModal(false);
     setReconnectConnectionId(null);
   };
 
@@ -940,7 +946,7 @@ export default function ProviderDetailPage() {
       const res = await fetch("/api/providers", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: providerId, ...formData }),
+        body: JSON.stringify({ provider: providerId, rejectDuplicateKey: true, ...formData }),
       });
 
       let data = null;
@@ -1753,7 +1759,7 @@ export default function ProviderDetailPage() {
                 <span className="text-xs text-text-muted font-medium">Strategy</span>
                 <select
                   value={
-                    isFreePiStrategyPage
+                    lockFreePiStrategy
                       ? providerStrategy === "round-robin"
                         ? "least-loaded"
                         : providerStrategy || "least-loaded"
@@ -1767,11 +1773,11 @@ export default function ProviderDetailPage() {
                   }}
                   className="py-1 px-2 text-xs text-text-main bg-background border border-border rounded-md focus:outline-none focus:border-primary"
                 >
-                  {!isFreePiStrategyPage && <option value="fill-first">Fill first</option>}
-                  {!isFreePiStrategyPage && <option value="round-robin">Round robin</option>}
+                  {!lockFreePiStrategy && <option value="fill-first">Fill first</option>}
+                  {!lockFreePiStrategy && <option value="round-robin">Round robin</option>}
                   <option value="least-loaded">Slot-aware (least loaded)</option>
                 </select>
-                {!isFreePiStrategyPage && providerStrategy === "round-robin" && (
+                {!lockFreePiStrategy && providerStrategy === "round-robin" && (
                   <div className="flex items-center gap-1.5">
                     <span className="text-xs text-text-muted">Sticky:</span>
                     <input

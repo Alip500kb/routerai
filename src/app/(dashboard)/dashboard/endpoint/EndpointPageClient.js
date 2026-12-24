@@ -28,6 +28,7 @@ import KeyShareModal from "./components/KeyShareModal";
 import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
+import { API_KEY_NAME_MAX_LENGTH, API_KEY_NOTE_MAX_LENGTH } from "@/shared/constants/apiKeys.js";
 
 function formatTokensNumber(num) {
   if (!num || num <= 0) return "0";
@@ -137,6 +138,30 @@ PermissionsEditor.propTypes = {
   lockedReason: PropTypes.string,
 };
 
+function KeyNoteField({ id, value, onChange }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={id} className="text-xs font-medium text-text-muted">Note</label>
+      <textarea
+        id={id}
+        rows={3}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="What is this key used for?"
+        maxLength={API_KEY_NOTE_MAX_LENGTH}
+        className="field-control w-full resize-y px-3 py-2 text-[13px]"
+      />
+      <p className="text-xs text-text-subtle">{value.length}/{API_KEY_NOTE_MAX_LENGTH}</p>
+    </div>
+  );
+}
+
+KeyNoteField.propTypes = {
+  id: PropTypes.string.isRequired,
+  value: PropTypes.string.isRequired,
+  onChange: PropTypes.func.isRequired,
+};
+
 function generateSnippet(lang, apiKey, baseUrl) {
   const url = `${baseUrl}/v1/chat/completions`;
   const model = "gpt-4";
@@ -158,6 +183,7 @@ export default function APIPageClient({ machineId }) {
   const [activeSnippetTab, setActiveSnippetTab] = useState("curl");
   const [showCodeSnippet, setShowCodeSnippet] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyNote, setNewKeyNote] = useState("");
   const [newCustomKey, setNewCustomKey] = useState("");
   const [newAppendSecret, setNewAppendSecret] = useState(true);
   const [newKeyLimit, setNewKeyLimit] = useState("");
@@ -170,6 +196,7 @@ export default function APIPageClient({ machineId }) {
   const [newKeyExpiresAt, setNewKeyExpiresAt] = useState("");
   const [editingKey, setEditingKey] = useState(null);
   const [editName, setEditName] = useState("");
+  const [editNote, setEditNote] = useState("");
   const [editLimit, setEditLimit] = useState("");
   const [editReset, setEditReset] = useState("never");
   const [editCustomReset, setEditCustomReset] = useState("");
@@ -928,6 +955,7 @@ const scopedModelPatterns =
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: newKeyName,
+          note: newKeyNote.trim(),
           customKey: newCustomKey.trim() || undefined,
           appendSecret: newAppendSecret,
           tokenLimit: limitNum,
@@ -946,6 +974,7 @@ const scopedModelPatterns =
         setCreatedKey(data.key);
         await fetchData();
         setNewKeyName("");
+        setNewKeyNote("");
         setNewCustomKey("");
         setNewAppendSecret(true);
         setNewKeyLimit("");
@@ -976,6 +1005,7 @@ const scopedModelPatterns =
  n += 1;
  }
  setNewKeyName(candidate);
+ setNewKeyNote(sourceKey.note || "");
  setNewKeyLimit(sourceKey.tokenLimit ? String(sourceKey.tokenLimit) : "");
  const resVal = sourceKey.resetInterval || "never";
  if (["never", "5h", "7d", "14d", "30d"].includes(resVal)) {
@@ -1754,6 +1784,7 @@ console.log(res.choices[0].message.content);`;
                         onClick={() => {
                           setEditingKey(key);
                           setEditName(key.name || "");
+                          setEditNote(key.note || "");
                           const lim = key.tokenLimit ? String(key.tokenLimit) : "";
                           setEditLimit(lim);
                           const resVal = key.resetInterval || "never";
@@ -1818,6 +1849,9 @@ console.log(res.choices[0].message.content);`;
                       </button>
                     </div>
                   </div>
+                  {key.note && (
+                    <p className="mt-1 truncate text-xs text-text-muted" title={key.note}>{key.note}</p>
+                  )}
 
                   {/* Middle row: Monospace key credential bar */}
                   <div className="my-2 flex items-center justify-between gap-2 p-1.5 rounded-md border border-border-subtle bg-surface-2 font-mono text-[11px]">
@@ -1976,6 +2010,7 @@ console.log(res.choices[0].message.content);`;
         onClose={() => {
           setShowAddModal(false);
           setNewKeyName("");
+          setNewKeyNote("");
         }}
       >
         <div className="flex flex-col gap-4">
@@ -1985,6 +2020,7 @@ console.log(res.choices[0].message.content);`;
             onChange={(e) => setNewKeyName(e.target.value)}
             placeholder="Production Key"
           />
+          <KeyNoteField id="new-key-note" value={newKeyNote} onChange={setNewKeyNote} />
           <Input
             label="Custom API Key (Optional)"
             value={newCustomKey}
@@ -2130,6 +2166,7 @@ console.log(res.choices[0].message.content);`;
               onClick={() => {
                 setShowAddModal(false);
                 setNewKeyName("");
+                setNewKeyNote("");
               }}
               variant="ghost"
               fullWidth
@@ -2153,7 +2190,9 @@ console.log(res.choices[0].message.content);`;
             value={editName}
             onChange={(e) => setEditName(e.target.value)}
             placeholder="Production Key"
+            maxLength={API_KEY_NAME_MAX_LENGTH}
           />
+          <KeyNoteField id="key-note" value={editNote} onChange={setEditNote} />
           <Input
             label="Token Limit (0 for unlimited)"
             type="number"
@@ -2271,6 +2310,7 @@ console.log(res.choices[0].message.content);`;
                 }
                 handleUpdateKeyQuota(editingKey.id, {
                   name: editName.trim() || editingKey.name,
+                  note: editNote.trim(),
                   tokenLimit: limitNum,
                   resetInterval: finalReset,
                   allowedModels: editAllowedModels.trim() || "*",
