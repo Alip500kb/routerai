@@ -17,6 +17,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
   const [phase, setPhase] = useState("idle"); // idle | waiting | error
   const [authUrl, setAuthUrl] = useState(null);
   const [windowOpened, setWindowOpened] = useState(false);
+  const [callbackUrl, setCallbackUrl] = useState("");
+  const [completing, setCompleting] = useState(false);
   const [error, setError] = useState(null);
 
   const onSuccessRef = useRef(onSuccess);
@@ -67,6 +69,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
         setPhase("idle");
         setAuthUrl(null);
         setWindowOpened(false);
+        setCallbackUrl("");
+        setCompleting(false);
         setError(null);
       }
       return;
@@ -76,6 +80,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
     setPhase("idle");
     setAuthUrl(null);
     setWindowOpened(false);
+    setCallbackUrl("");
+    setCompleting(false);
     setError(null);
   }, [isOpen, stopPolling]);
 
@@ -108,6 +114,35 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
     }
   }, [reconnectConnectionId, startPolling]);
 
+  const handleComplete = useCallback(async () => {
+    const value = callbackUrl.trim();
+    if (!value || completing) return;
+    setCompleting(true);
+    setError(null);
+    try {
+      const isClientToken = value.startsWith("__client=") || /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(value);
+      const res = await fetch("/api/oauth/capy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          isClientToken ? { action: "complete", clientToken: value } : { action: "complete", callbackUrl: value }
+        ),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.result?.success) {
+        throw new Error(data.error || "Gagal menyelesaikan login Capy");
+      }
+      stopPolling();
+      onSuccessRef.current?.(data.result.connection);
+      onCloseRef.current?.();
+    } catch (err) {
+      setError(err?.message || "Gagal menyelesaikan login Capy");
+      setPhase("error");
+    } finally {
+      setCompleting(false);
+    }
+  }, [callbackUrl, completing, stopPolling]);
+
   const handleClose = useCallback(() => {
     stopPolling();
     onCloseRef.current?.();
@@ -130,7 +165,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
               <p className="text-xs text-text-muted">
                 xrouter membuka jendela browser khusus untuk login Google (Clerk) seperti aplikasi Capy.
                 Setelah login, koneksi Capy tersimpan otomatis — tidak perlu aplikasi Capy desktop atau
-                file sesi desktop.
+                file sesi desktop. Jika xrouter berjalan di server, login lewat browser kamu lalu tempel
+                cookie <code>__client</code> di langkah berikutnya.
               </p>
             </div>
 
@@ -161,9 +197,41 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
                   ? "Jendela browser xrouter sudah dibuka dengan profil terpisah. Selesaikan login Google di jendela itu — tab ini akan tersambung otomatis."
                   : "Selesaikan login Google di tab yang sudah dibuka — tab ini akan tersambung otomatis."}
               </p>
-              <p className="text-xs text-text-muted mt-2">
-                Jika browser menanyakan izin membuka xrouter, centang &quot;Selalu izinkan&quot; lalu klik Buka.
-              </p>
+              {windowOpened ? (
+                <p className="text-xs text-text-muted mt-2">
+                  Jika browser menanyakan izin membuka xrouter, centang &quot;Selalu izinkan&quot; lalu klik Buka.
+                </p>
+              ) : (
+                <p className="text-xs text-text-muted mt-2">
+                  Jika xrouter berjalan di server, login otomatis tidak tersedia. Login dulu di{" "}
+                  <a href="https://capy.ai" target="_blank" rel="noreferrer" className="text-primary underline">
+                    capy.ai
+                  </a>{" "}
+                  dengan Google, lalu buka DevTools (F12) → Application → Cookies → <code>https://clerk.capy.ai</code>{" "}
+                  → salin nilai cookie <code>__client</code> dan tempel di kolom di bawah. Jika browser menampilkan
+                  URL <code>capy://app/...</code>, URL itu juga bisa ditempel.
+                </p>
+              )}
+            </div>
+
+            <div className="bg-sidebar p-3 rounded-lg flex flex-col gap-2">
+              <label className="text-xs font-medium text-text-main" htmlFor="capy-callback-url">
+                Tempel URL callback atau cookie __client (opsional)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="capy-callback-url"
+                  type="text"
+                  value={callbackUrl}
+                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  placeholder="capy://app/?... atau eyJ... (cookie __client)"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-border bg-background text-xs text-text-main"
+                  disabled={completing}
+                />
+                <Button onClick={handleComplete} disabled={!callbackUrl.trim() || completing} size="sm">
+                  {completing ? "Memproses..." : "Selesaikan login"}
+                </Button>
+              </div>
             </div>
 
             <div className="flex gap-2">

@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import {
+  completeCapyBrowserLogin,
+  completeCapyBrowserLoginWithClientToken,
   getCapyBrowserLoginStatus,
+  parseCapyCallbackUrl,
   startCapyBrowserLogin,
 } from "@/lib/oauth/services/capy.js";
 
@@ -13,6 +16,17 @@ export const dynamic = "force-dynamic";
  *                                        -> starts a Clerk OAuth sign-in and
  *                                           returns { signInId, url } to open
  *                                           in a browser tab.
+ * - POST /api/oauth/capy { action: "complete", callbackUrl }
+ *                                        -> finishes the login from the
+ *                                           `capy://app/?...` callback URL the
+ *                                           user's browser landed on (remote /
+ *                                           server deployments where the local
+ *                                           protocol handler is unreachable).
+ * - POST /api/oauth/capy { action: "complete", clientToken }
+ *                                        -> finishes the login from the Clerk
+ *                                           `__client` cookie copied out of the
+ *                                           user's browser (remote/server
+ *                                           deployments).
  */
 export async function GET(request) {
   try {
@@ -46,8 +60,21 @@ export async function POST(request) {
       return NextResponse.json(result);
     }
 
+    if (action === "complete") {
+      const clientToken = body?.clientToken || body?.token || null;
+      if (clientToken) {
+        const result = await completeCapyBrowserLoginWithClientToken(clientToken, {
+          reconnectConnectionId: body?.reconnectConnectionId || null,
+        });
+        return NextResponse.json({ ok: true, result });
+      }
+      const params = parseCapyCallbackUrl(body?.callbackUrl || body?.url || "");
+      const result = await completeCapyBrowserLogin(params);
+      return NextResponse.json({ ok: true, result });
+    }
+
     return NextResponse.json(
-      { error: "Capy OAuth supports actions: authorize, status." },
+      { error: "Capy OAuth supports actions: authorize, status, complete." },
       { status: 400 }
     );
   } catch (error) {

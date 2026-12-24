@@ -191,6 +191,46 @@ function clerkErrorDetail(res) {
   return err?.long_message || err?.message || res.text.slice(0, 200);
 }
 
+function decodeJwtPayload(token) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3) return null;
+    const json = Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cookie-mode FAPI GET (Cookie __client + Origin https://capy.ai, no
+ * _is_native). Used for the remote-deployment flow where the user pastes the
+ * `__client` cookie from their browser.
+ */
+async function clerkCookieGet(pathname, { clientJwt }) {
+  const res = await fetch(`${FAPI}${pathname}`, {
+    method: "GET",
+    headers: {
+      Cookie: `__client=${clientJwt}`,
+      Accept: "application/json",
+      Origin: ORIGIN,
+      "__clerk_api_version": CLERK_API_VERSION,
+      "_clerk_js_version": CLERK_JS_VERSION,
+      "User-Agent": CHROME_UA,
+    },
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* non-JSON error page */
+  }
+  return { status: res.status, ok: res.ok, json, text };
+}
+
 async function mintSessionJwt({ clientJwt, clientJwts = [], sessionId }) {
   // Mint with the __client cookie + Origin https://capy.ai (no _is_native):
   // that yields a session JWT with azp=https://capy.ai, which api.capy.ai
@@ -264,24 +304,33 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     throw err;
   }
   // Clerk only redirects to allowlisted URLs; the Capy instance allowlists the
-  // desktop app's `capy://app/` scheme. xrouter registers itself as the
-  // `capy://` handler so the browser delivers the callback to xrouter.
+  // desktop app's `capy://app/` scheme. When the dashboard runs on this same
+  // machine (localhost origin), xrouter registers itself as the `capy://`
+  // handler so the browser delivers the callback to xrouter automatically.
+  // On a remote/server deployment the user's browser is on another machine, so
+  // the callback URL is pasted back into the dashboard instead (see
+  // parseCapyCallbackUrl + POST /api/oauth/capy { action: "complete" }).
   let port = 20128;
+  let local = false;
   try {
     const parsed = new URL(base);
     if (parsed.port) port = Number(parsed.port);
     else if (parsed.protocol === "https:") port = 443;
     else port = 80;
+    local = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
   } catch {
     /* keep default */
   }
-  let cliToken = null;
-  try {
-    cliToken = await getConsistentMachineId("9r-cli-auth");
-  } catch {
-    /* handler relay will fail without a token; login still returns the URL */
+  let handler = { registered: false };
+  if (local) {
+    let cliToken = null;
+    try {
+      cliToken = await getConsistentMachineId("9r-cli-auth");
+    } catch {
+      /* handler relay will fail without a token; login still returns the URL */
+    }
+    handler = ensureCapyProtocolHandler({ port, token: cliToken });
   }
-  const handler = ensureCapyProtocolHandler({ port, token: cliToken });
   const redirectUrl = CAPY_OAUTH_REDIRECT_URL;
   const res = await clerkFormPost("/v1/client/sign_ins", {
     strategy: "oauth_google",
@@ -308,14 +357,12 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
   };
   writePending(pending);
   let loginWindow = { opened: false, reason: "remote-origin" };
-  try {
-    const parsed = new URL(base);
-    const local = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
-    if (local) {
+  if (local) {
+    try {
       loginWindow = openCapyLoginWindow(url);
+    } catch {
+      /* fall back to a normal browser tab */
     }
-  } catch {
-    /* fall back to a normal browser tab */
   }
   return {
     ok: true,
@@ -325,6 +372,37 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     handlerRegistered: handler?.registered === true,
     windowOpened: loginWindow?.opened === true,
   };
+}
+
+/**
+ * Parse the Clerk callback URL the browser ends up on after Google sign-in:
+ * `capy://app/?__clerk_status=...&rotating_token_nonce=...` (also accepts a
+ * bare query string or any URL carrying those params). Used by the dashboard's
+ * "paste callback URL" step for remote/server deployments where the browser
+ * cannot reach xrouter's local `capy://` handler.
+ */
+export function parseCapyCallbackUrl(input) {
+  const raw = String(input || "").trim();
+  if (!raw) throw new Error("URL callback kosong");
+  let query = "";
+  if (raw.startsWith("?")) {
+    query = raw.slice(1);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    const qIndex = raw.indexOf("?");
+    query = qIndex === -1 ? "" : raw.slice(qIndex + 1);
+  } else {
+    query = raw;
+  }
+  const hashIndex = query.indexOf("#");
+  if (hashIndex !== -1) query = query.slice(0, hashIndex);
+  const params = new URLSearchParams(query);
+  const rotatingTokenNonce = params.get("rotating_token_nonce");
+  const clerkStatus = params.get("__clerk_status");
+  const clerkErrorCode = params.get("__clerk_error_code");
+  if (!rotatingTokenNonce && !clerkStatus && !clerkErrorCode) {
+    throw new Error("URL callback tidak berisi parameter Clerk (__clerk_status / rotating_token_nonce)");
+  }
+  return { rotatingTokenNonce, clerkStatus, clerkErrorCode };
 }
 
 /**
@@ -347,6 +425,52 @@ export async function completeCapyBrowserLogin({ rotatingTokenNonce = null, cler
     writePending({ ...pending, status: "failed", error: err?.message || String(err) });
     throw err;
   }
+}
+
+/**
+ * Finish the login from a Clerk `__client` cookie value copied out of the
+ * user's browser. This is the remote/server deployment path: the browser runs
+ * on another machine and cannot reach xrouter's local `capy://` handler, so
+ * the user logs in at https://capy.ai and pastes the `__client` cookie. The
+ * cookie is the Clerk client token; GET /v1/client lists its sessions and the
+ * active one is saved as the Capy connection.
+ */
+export async function completeCapyBrowserLoginWithClientToken(clientToken, { reconnectConnectionId = null } = {}) {
+  const token = String(clientToken || "").trim().replace(/^__client=/, "");
+  if (!token) throw new Error("Token __client kosong");
+  const payload = decodeJwtPayload(token);
+  if (!payload || typeof payload.id !== "string" || !payload.id.startsWith("client_")) {
+    throw new Error(
+      "Token bukan cookie __client Clerk. Salin nilai cookie __client (bukan __session) dari https://clerk.capy.ai."
+    );
+  }
+  const res = await clerkCookieGet("/v1/client", { clientJwt: token });
+  if (!res.ok) {
+    throw new Error(`Clerk /v1/client ${res.status}: ${clerkErrorDetail(res)}`);
+  }
+  const client = res.json?.response || {};
+  const sessions = Array.isArray(client.sessions) ? client.sessions : [];
+  const session =
+    sessions.find((s) => s?.id === client.last_active_session_id && s?.status === "active") ||
+    sessions.find((s) => s?.status === "active") ||
+    sessions[0] ||
+    null;
+  if (!session?.id) {
+    throw new Error("Tidak ada sesi aktif di browser. Login dulu di https://capy.ai lalu salin cookie __client.");
+  }
+  const pending = readPending();
+  const reconnectId = reconnectConnectionId || pending?.reconnectConnectionId || null;
+  const result = await finalizeCapyConnection({
+    clientJwt: token,
+    candidateJwts: [token],
+    sessionId: session.id,
+    userId: session.user?.id || null,
+    reconnectConnectionId: reconnectId,
+  });
+  if (pending && pending.status === "pending") {
+    writePending({ ...pending, status: "completed", result, error: null });
+  }
+  return result;
 }
 
 /**

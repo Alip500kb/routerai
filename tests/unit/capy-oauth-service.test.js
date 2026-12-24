@@ -33,8 +33,12 @@ vi.mock("open-sse/services/capyDevice/enroll.js", () => ({
 }));
 
 let mod;
+let protocolHandlerMock;
+let browserWindowMock;
 
 beforeAll(async () => {
+  protocolHandlerMock = await import("../../src/lib/oauth/services/capyProtocolHandler.js");
+  browserWindowMock = await import("../../src/lib/oauth/services/capyBrowserWindow.js");
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "xrouter-capy-oauth-"));
   process.env.DATA_DIR = path.join(tmpRoot, "data");
   mod = await import("../../src/lib/oauth/services/capy.js");
@@ -183,6 +187,81 @@ describe("Capy browser OAuth (Clerk native-client flow)", () => {
         clerkErrorCode: "oauth_token_exchange_error",
       })
     ).rejects.toThrow("Login Google gagal (oauth_token_exchange_error)");
+  });
+
+  it("does not register a local protocol handler or open a window for a remote (server) origin", async () => {
+    protocolHandlerMock.ensureCapyProtocolHandler.mockClear();
+    browserWindowMock.openCapyLoginWindow.mockClear();
+    const result = await mod.startCapyBrowserLogin({ origin: "https://xrouter.example.com" });
+    expect(result.ok).toBe(true);
+    expect(result.windowOpened).toBe(false);
+    expect(result.handlerRegistered).toBe(false);
+    expect(protocolHandlerMock.ensureCapyProtocolHandler).not.toHaveBeenCalled();
+    expect(browserWindowMock.openCapyLoginWindow).not.toHaveBeenCalled();
+  });
+
+  it("parses the pasted capy:// callback URL (with or without fragment / bare query)", () => {
+    expect(
+      mod.parseCapyCallbackUrl("capy://app/?__clerk_status=complete&rotating_token_nonce=abc123")
+    ).toEqual({ rotatingTokenNonce: "abc123", clerkStatus: "complete", clerkErrorCode: null });
+    expect(
+      mod.parseCapyCallbackUrl("capy://app/?__clerk_status=complete&rotating_token_nonce=abc123#")
+    ).toEqual({ rotatingTokenNonce: "abc123", clerkStatus: "complete", clerkErrorCode: null });
+    expect(
+      mod.parseCapyCallbackUrl("?__clerk_status=failed&__clerk_error_code=oauth_access_denied")
+    ).toEqual({ rotatingTokenNonce: null, clerkStatus: "failed", clerkErrorCode: "oauth_access_denied" });
+    expect(() => mod.parseCapyCallbackUrl("capy://app/")).toThrow("tidak berisi parameter Clerk");
+    expect(() => mod.parseCapyCallbackUrl("")).toThrow("URL callback kosong");
+  });
+
+  it("completes the login from a pasted callback URL (server deployment flow)", async () => {
+    await mod.startCapyBrowserLogin({ origin: "https://xrouter.example.com" });
+    requests.length = 0;
+    const params = mod.parseCapyCallbackUrl(
+      "capy://app/?__clerk_status=complete&rotating_token_nonce=nonce-pasted"
+    );
+    const result = await mod.completeCapyBrowserLogin(params);
+    expect(result.success).toBe(true);
+    const reload = requests.find((r) => r.url.includes("/v1/client/sign_ins/sia_test"));
+    expect(reload.url).toContain("rotating_token_nonce=nonce-pasted");
+    expect(reload.headers.Authorization).toBe("Bearer client-jwt-1");
+    expect(createdConnections).toHaveLength(1);
+  });
+
+  it("completes the login from a pasted __client cookie (server deployment flow)", async () => {
+    const payload = Buffer.from(JSON.stringify({ id: "client_test", rotating_token: "rt" })).toString("base64url");
+    const token = `eyJhbGciOiJSUzI1NiJ9.${payload}.sig`;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, init = {}) => {
+      const href = String(url);
+      if (href.endsWith("/v1/client") && (init.headers || {}).Cookie === `__client=${token}`) {
+        return jsonResponse({
+          response: {
+            id: "client_test",
+            last_active_session_id: "sess_1",
+            sessions: [{ id: "sess_1", status: "active", user: { id: "user_1" } }],
+          },
+        });
+      }
+      return baseFetch(url, init);
+    });
+    const result = await mod.completeCapyBrowserLoginWithClientToken(token);
+    expect(result.success).toBe(true);
+    expect(createdConnections).toHaveLength(1);
+    expect(createdConnections[0].accessToken).toBe(token);
+    expect(createdConnections[0].providerSpecificData.sessionId).toBe("sess_1");
+    const mint = requests.find((r) => r.url.includes("/v1/client/sessions/sess_1/tokens"));
+    expect(mint.headers.Cookie).toBe(`__client=${token}`);
+    expect(mint.headers.Origin).toBe("https://capy.ai");
+    expect(mint.url).not.toContain("_is_native");
+  });
+
+  it("rejects a pasted __session JWT with a clear message", async () => {
+    const payload = Buffer.from(JSON.stringify({ sid: "sess_1", sub: "user_1", exp: 1 })).toString("base64url");
+    const sessionJwt = `eyJhbGciOiJSUzI1NiJ9.${payload}.sig`;
+    await expect(mod.completeCapyBrowserLoginWithClientToken(sessionJwt)).rejects.toThrow(
+      "Token bukan cookie __client Clerk"
+    );
   });
 
   it("reloads the sign-in attempt to report the real reason when Clerk sends no error code", async () => {
