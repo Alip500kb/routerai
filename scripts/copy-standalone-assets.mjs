@@ -127,6 +127,11 @@ if (existsSync(agyMcpSrc)) {
 
   const wreqSrc = resolve(projectRoot, "node_modules", "wreq-js");
   const wreqBindingSrc = resolve(projectRoot, "node_modules", "@wreq-js");
+  // ws is imported at runtime by open-sse/services/capyDevice/index.js, which is
+  // loaded by file URL (custom-server.js and the device routes), so Next's file
+  // tracer never sees it. Without it the headless device controller fails to
+  // load and the tunnel stays "not wired" on standalone deployments.
+  const wsSrc = resolve(projectRoot, "node_modules", "ws");
 
   for (const targetDir of standaloneDirs) {
     const wreqDest = resolve(targetDir, "node_modules", "wreq-js");
@@ -138,6 +143,11 @@ if (existsSync(agyMcpSrc)) {
     if (existsSync(wreqBindingSrc)) {
       cpSync(wreqBindingSrc, wreqBindingDest, { recursive: true, force: true });
       console.log(`[standalone-assets] Copied @wreq-js to ${wreqBindingDest}`);
+    }
+    const wsDest = resolve(targetDir, "node_modules", "ws");
+    if (existsSync(wsSrc)) {
+      cpSync(wsSrc, wsDest, { recursive: true, force: true });
+      console.log(`[standalone-assets] Copied ws to ${wsDest}`);
     }
   }
 }

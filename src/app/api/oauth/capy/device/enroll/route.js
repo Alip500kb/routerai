@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import {
+  ensureTunnelController,
   pollEnrollment,
   startEnrollment,
+  startTunnel,
   writeDeviceCredentials,
 } from "open-sse/services/capyDevice/enroll.js";
 
@@ -56,12 +58,15 @@ export async function GET(request) {
         createdAt: new Date().toISOString(),
       };
       writeDeviceCredentials(creds);
+      await ensureTunnelController();
+      const started = await startTunnel();
       return NextResponse.json(
         {
           status: "approved",
           deviceId: creds.deviceId,
           orgId: creds.orgId,
           orgName: result.orgName,
+          tunnelState: started?.state || null,
         },
         { headers: NO_STORE }
       );

@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { getWritableDataDir } from "../../utils/writableDataDir.js";
 
 const API = "https://api.capy.ai";
@@ -17,6 +18,11 @@ const ORIGIN = "https://capy.ai";
 const DESKTOP_UA = "capy-desktop/0.13.2";
 const CREDENTIALS_FILENAME = "capy-device.json";
 const REQUEST_TIMEOUT_MS = 15000;
+const ACTIVE_TUNNEL_STATES = ["connecting", "connected", "ready"];
+
+// Hidden from bundlers: the controller module lives on disk next to the server
+// entry point, not in the webpack graph, so it must be imported at runtime.
+const nativeImport = new Function("specifier", "return import(specifier)");
 
 // globalThis so every Next.js route chunk (and custom-server.js) shares one
 // tunnel controller/state instance in the same process.
@@ -26,6 +32,7 @@ function state() {
       tunnelController: null,
       tunnelState: "not-wired",
       lastError: null,
+      autoStartDone: false,
     };
   }
   return globalThis.__xrouterCapyDeviceEnrollState;
@@ -149,6 +156,75 @@ export function setTunnelController(controller) {
   if (reported?.lastError) state().lastError = reported.lastError;
 }
 
+function controllerModuleCandidates() {
+  const roots = new Set();
+  try {
+    roots.add(process.cwd());
+  } catch {
+    // cwd unavailable
+  }
+  try {
+    if (process.argv[1]) roots.add(path.dirname(process.argv[1]));
+  } catch {
+    // argv unavailable
+  }
+  const candidates = [];
+  for (const root of roots) {
+    candidates.push(path.join(root, "open-sse", "services", "capyDevice", "index.js"));
+    candidates.push(
+      path.join(root, ".next", "standalone", "open-sse", "services", "capyDevice", "index.js")
+    );
+  }
+  return candidates;
+}
+
+let controllerInstallPromise = null;
+
+async function defaultLoadControllerModule(modPath) {
+  return nativeImport(pathToFileURL(modPath).href);
+}
+
+// Wire the default headless-device controller when the server entry point did
+// not do it (standalone `server.js`, `next start`, dev mode). custom-server.js
+// installs it at boot; this keeps the device routes working everywhere else.
+export async function ensureTunnelController({ loadModule = defaultLoadControllerModule } = {}) {
+  if (state().tunnelController) return true;
+  if (!controllerInstallPromise) {
+    controllerInstallPromise = (async () => {
+      const modPath = controllerModuleCandidates().find((candidate) => fs.existsSync(candidate));
+      if (!modPath) return false;
+      const mod = await loadModule(modPath);
+      if (typeof mod?.installHeadlessDeviceController !== "function") return false;
+      mod.installHeadlessDeviceController();
+      return Boolean(state().tunnelController);
+    })()
+      .catch((error) => {
+        state().lastError = error?.message || String(error);
+        return false;
+      })
+      .finally(() => {
+        controllerInstallPromise = null;
+      });
+  }
+  return controllerInstallPromise;
+}
+
+// Status polling entry point: wires the controller and starts the tunnel once
+// per process when credentials are already on disk. A manual stop disables the
+// auto-start so the dashboard's stop button sticks.
+export async function ensureDeviceReady() {
+  await ensureTunnelController();
+  if (!state().tunnelController) return getDeviceStatus();
+  if (state().autoStartDone) return getDeviceStatus();
+  const creds = readDeviceCredentials();
+  if (!creds?.deviceId || !creds?.deviceToken) return getDeviceStatus();
+  state().autoStartDone = true;
+  const current = getDeviceStatus();
+  if (ACTIVE_TUNNEL_STATES.includes(current.tunnelState)) return current;
+  await startTunnel();
+  return getDeviceStatus();
+}
+
 export async function startTunnel() {
   if (!state().tunnelController) {
     state().tunnelState = "not-wired";
@@ -176,6 +252,7 @@ export async function stopTunnel() {
     state().tunnelState = "not-wired";
     return { ok: false, state: "not-wired" };
   }
+  state().autoStartDone = true;
   state().lastError = null;
   try {
     await state().tunnelController.stop();
@@ -226,5 +303,6 @@ export function resetEnrollmentState() {
   state().tunnelController = null;
   state().tunnelState = "not-wired";
   state().lastError = null;
+  state().autoStartDone = false;
   clearDeviceCredentials();
 }

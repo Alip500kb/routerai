@@ -71,6 +71,7 @@ COPY --from=builder /app/node_modules/undici ./node_modules/undici
 COPY --from=builder /app/node_modules/confbox ./node_modules/confbox
 COPY --from=builder /app/node_modules/jose ./node_modules/jose
 COPY --from=builder /app/node_modules/bcryptjs ./node_modules/bcryptjs
+COPY --from=builder /app/node_modules/ws ./node_modules/ws
 
 RUN mkdir -p /app/data && chown -R node:node /app && \
   mkdir -p /app/data-home && chown node:node /app/data-home && \

@@ -18,6 +18,8 @@ const {
   writeDeviceCredentials,
   clearDeviceCredentials,
   setTunnelController,
+  ensureTunnelController,
+  ensureDeviceReady,
   startTunnel,
   stopTunnel,
   getDeviceStatus,
@@ -275,5 +277,68 @@ describe("capy device status and tunnel", () => {
 
     expect(getDeviceStatus().tunnelState).toBe("not-wired");
     expect(getDeviceStatus().worktrees).toEqual([]);
+  });
+
+  it("ensureTunnelController installs the controller module when none is wired", async () => {
+    const controller = makeController();
+    const loadModule = vi.fn(async () => ({
+      installHeadlessDeviceController: () => setTunnelController(controller),
+    }));
+
+    await expect(ensureTunnelController({ loadModule })).resolves.toBe(true);
+
+    expect(loadModule).toHaveBeenCalledTimes(1);
+    expect(loadModule.mock.calls[0][0]).toMatch(/open-sse[\\/]services[\\/]capyDevice[\\/]index\.js$/);
+    expect(getDeviceStatus().tunnelState).toBe("stopped");
+  });
+
+  it("ensureTunnelController surfaces module load failures", async () => {
+    const loadModule = vi.fn(async () => {
+      throw new Error("Cannot find package 'ws'");
+    });
+
+    await expect(ensureTunnelController({ loadModule })).resolves.toBe(false);
+
+    const status = getDeviceStatus();
+    expect(status.tunnelState).toBe("not-wired");
+    expect(status.lastError).toBe("Cannot find package 'ws'");
+  });
+
+  it("ensureDeviceReady auto-starts the tunnel once when credentials exist", async () => {
+    writeDeviceCredentials(sampleCreds);
+    const controller = makeController();
+    setTunnelController(controller);
+
+    const status = await ensureDeviceReady();
+
+    expect(controller.start).toHaveBeenCalledTimes(1);
+    expect(status.tunnelState).toBe("connected");
+
+    await ensureDeviceReady();
+    expect(controller.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("ensureDeviceReady does not start the tunnel without credentials", async () => {
+    const controller = makeController();
+    setTunnelController(controller);
+
+    const status = await ensureDeviceReady();
+
+    expect(controller.start).not.toHaveBeenCalled();
+    expect(status.enrolled).toBe(false);
+    expect(status.tunnelState).toBe("stopped");
+  });
+
+  it("ensureDeviceReady does not restart after a manual stop", async () => {
+    writeDeviceCredentials(sampleCreds);
+    const controller = makeController();
+    setTunnelController(controller);
+    await stopTunnel();
+    controller.start.mockClear();
+
+    const status = await ensureDeviceReady();
+
+    expect(controller.start).not.toHaveBeenCalled();
+    expect(status.tunnelState).toBe("stopped");
   });
 });
