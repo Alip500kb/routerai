@@ -541,12 +541,9 @@ export async function createCapyJam({
     model: { modelId, reasoningMode },
     device: {
       deviceId,
-      workspace: {
-        kind: "worktree",
-        base: { root: worktreeRoot },
-        repos: [],
-        root: worktreeRoot,
-      },
+      workspace: worktreeRoot
+        ? { kind: "worktree", base: { root: worktreeRoot }, repos: [], root: worktreeRoot }
+        : { kind: "worktree" },
     },
   };
 
@@ -1336,18 +1333,6 @@ export class CapyExecutor extends BaseExecutor {
         transformedBody: bodyObj,
       };
     }
-    if (!worktreeRoot) {
-      return {
-        response: errorResponse(
-          400,
-          "capy: tidak ada worktree Capy di device ini. Pastikan device Capy (desktop atau headless xrouter) punya minimal satu worktree.",
-          "capy_no_worktree"
-        ),
-        url: `${API}/app`,
-        headers: {},
-        transformedBody: bodyObj,
-      };
-    }
     const device = { orgId, deviceId };
     // Native-forward: the jam agent's own tool_use blocks are translated to
     // the client harness's tool names (Claude Code / Hermes / OpenAI) and
@@ -1412,6 +1397,18 @@ export class CapyExecutor extends BaseExecutor {
       if (err?.name === "AbortError") {
         return {
           response: errorResponse(499, "Request aborted", "capy_aborted"),
+          url: `${API}/app`,
+          headers: {},
+          transformedBody: { modelId, jamId: null },
+        };
+      }
+      if (!worktreeRoot && /worktree/i.test(String(err?.message || err))) {
+        return {
+          response: errorResponse(
+            400,
+            "capy: tidak ada worktree Capy di device ini dan server menolak membuat worktree baru. Pastikan device Capy (desktop atau headless xrouter) punya minimal satu worktree.",
+            "capy_no_worktree"
+          ),
           url: `${API}/app`,
           headers: {},
           transformedBody: { modelId, jamId: null },

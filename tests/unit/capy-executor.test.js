@@ -16,6 +16,9 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const fetchMock = vi.fn();
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
@@ -833,6 +836,54 @@ describe("capy native-forward tool translation", () => {
     const retryPayload = JSON.parse(createCalls[1][1].body);
     expect(retryPayload.device.deviceId).toBe("device_headless");
     expect(retryPayload.device.workspace.root).toBe("/home/alip/.capy/worktrees/jam_headless");
+  });
+
+  it("asks the server to create a new worktree when the device has none", async () => {
+    const emptyBase = fs.mkdtempSync(path.join(os.tmpdir(), "xrouter-capy-nowt-"));
+    const prevBase = process.env.CAPY_WORKTREE_BASE;
+    process.env.CAPY_WORKTREE_BASE = emptyBase;
+    try {
+      fetchMock
+        .mockResolvedValueOnce(jsonRes({ object: "token", jwt: "jwt-nowt" }))
+        // discovery: me, orgs, devices, worktrees (empty)
+        .mockResolvedValueOnce(jsonRes({ preferences: { preferredOrgId: "org_nowt" } }))
+        .mockResolvedValueOnce(jsonRes([{ id: "org_nowt", name: "Org" }]))
+        .mockResolvedValueOnce(jsonRes([{ id: "device_nowt", connected: true }]))
+        .mockResolvedValueOnce(jsonRes({ entries: [] }))
+        // create jam: the server creates a fresh worktree on the device
+        .mockResolvedValueOnce(jsonRes({ id: "jam_01NOWT", primaryMachine: { kind: "device" } }))
+        .mockResolvedValueOnce(streamWithEvents([answerEvent("fresh worktree ok", [], "e1")]));
+
+      const ex = new CapyExecutor();
+      const res = await ex.execute({
+        model: "particle/particle-1",
+        body: { messages: [{ role: "user", content: "Hi" }] },
+        stream: false,
+        credentials: {
+          accessToken: "client-jwt-nowt",
+          providerSpecificData: {
+            sessionId: "sess_nowt",
+            orgId: "org_nowt",
+            deviceId: "device_nowt",
+            worktreeRoot: "",
+          },
+        },
+        log,
+      });
+
+      expect(res.response.status).toBe(200);
+      const body = await res.response.json();
+      expect(body.choices[0].message.content).toBe("fresh worktree ok");
+      const createCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/app/orgs/org_nowt/jams"));
+      expect(createCall).toBeTruthy();
+      const payload = JSON.parse(createCall[1].body);
+      expect(payload.device.deviceId).toBe("device_nowt");
+      expect(payload.device.workspace).toEqual({ kind: "worktree" });
+    } finally {
+      if (prevBase === undefined) delete process.env.CAPY_WORKTREE_BASE;
+      else process.env.CAPY_WORKTREE_BASE = prevBase;
+      fs.rmSync(emptyBase, { recursive: true, force: true });
+    }
   });
 });
 
