@@ -6,13 +6,16 @@
 // browser OAuth flow from xrouter:
 //
 //   1. POST /v1/client/sign_ins (form-encoded)
-//        strategy=oauth_google&redirect_url=<origin>/api/oauth/capy/callback
-//        &oidc_prompt=select_account
+//        strategy=oauth_google&redirect_url=capy://app/&oidc_prompt=select_account
 //      -> external_verification_redirect_url (Google) + __client cookie
 //         (the Clerk client token, kept in the pending login file).
+//      Clerk only redirects to allowlisted URLs and the Capy instance only
+//      allowlists the desktop app's `capy://app/` scheme, so xrouter registers
+//      itself as the `capy://` protocol handler (capyProtocolHandler.js).
 //   2. The dashboard opens that URL in a browser tab. After Google sign-in
-//      Clerk redirects to <origin>/api/oauth/capy/callback with
-//      __clerk_status + rotating_token_nonce.
+//      Clerk redirects to capy://app/?__clerk_status=...&rotating_token_nonce=...
+//      and the browser hands that deep link to xrouter's handler, which relays
+//      it to GET /api/oauth/capy/callback.
 //   3. GET /v1/client/sign_ins/<id>?rotating_token_nonce=... (Cookie __client)
 //      -> created_session_id + rotated client token (Authorization header).
 //      A transferable external account is completed with
@@ -37,6 +40,8 @@ import {
   updateProviderConnection,
 } from "@/models";
 import { getWritableDataDir } from "open-sse/utils/writableDataDir.js";
+import { getConsistentMachineId } from "@/shared/utils/machineId";
+import { CAPY_OAUTH_REDIRECT_URL, ensureCapyProtocolHandler } from "./capyProtocolHandler.js";
 
 const API = "https://api.capy.ai";
 const FAPI = "https://clerk.capy.ai";
@@ -219,7 +224,26 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     err.code = "CAPY_BAD_ORIGIN";
     throw err;
   }
-  const redirectUrl = `${base}/api/oauth/capy/callback`;
+  // Clerk only redirects to allowlisted URLs; the Capy instance allowlists the
+  // desktop app's `capy://app/` scheme. xrouter registers itself as the
+  // `capy://` handler so the browser delivers the callback to xrouter.
+  let port = 20128;
+  try {
+    const parsed = new URL(base);
+    if (parsed.port) port = Number(parsed.port);
+    else if (parsed.protocol === "https:") port = 443;
+    else port = 80;
+  } catch {
+    /* keep default */
+  }
+  let cliToken = null;
+  try {
+    cliToken = await getConsistentMachineId("9r-cli-auth");
+  } catch {
+    /* handler relay will fail without a token; login still returns the URL */
+  }
+  const handler = ensureCapyProtocolHandler({ port, token: cliToken });
+  const redirectUrl = CAPY_OAUTH_REDIRECT_URL;
   const res = await clerkFormPost("/v1/client/sign_ins", {
     strategy: "oauth_google",
     redirect_url: redirectUrl,
@@ -244,7 +268,13 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     result: null,
   };
   writePending(pending);
-  return { ok: true, signInId: pending.signInId, url, redirectUrl };
+  return {
+    ok: true,
+    signInId: pending.signInId,
+    url,
+    redirectUrl,
+    handlerRegistered: handler?.registered === true,
+  };
 }
 
 /**
