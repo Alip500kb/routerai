@@ -311,10 +311,28 @@ export async function completeCapyBrowserLogin({ rotatingTokenNonce = null, cler
   }
 }
 
+/**
+ * Clerk redirects with `__clerk_status=failed` and no error code when the
+ * sign-in was blocked or the OAuth exchange failed; the actual reason is
+ * stored on the sign-in attempt (`first_factor_verification.error`). Reload it
+ * so the dashboard shows the real message instead of "unknown".
+ */
+async function signInFailureDetail(pending) {
+  try {
+    const reload = await clerkGet(`/v1/client/sign_ins/${encodeURIComponent(pending.signInId)}`, {
+      clientJwt: pending.clientJwt,
+    });
+    const error = reload.json?.response?.first_factor_verification?.error;
+    return error?.long_message || error?.message || error?.code || null;
+  } catch {
+    return null;
+  }
+}
+
 async function finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus, clerkErrorCode }) {
   const transferable = clerkErrorCode === "external_account_exists" || clerkErrorCode === "external_account_not_found";
   if (clerkStatus === "failed" && !transferable) {
-    throw new Error(`Login Google gagal (${clerkErrorCode || "unknown"})`);
+    throw new Error(`Login Google gagal (${clerkErrorCode || (await signInFailureDetail(pending)) || "unknown"})`);
   }
   const query = rotatingTokenNonce ? `?rotating_token_nonce=${encodeURIComponent(rotatingTokenNonce)}` : "";
   const reload = await clerkGet(`/v1/client/sign_ins/${encodeURIComponent(pending.signInId)}${query}`, {
