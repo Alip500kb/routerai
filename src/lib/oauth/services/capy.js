@@ -143,7 +143,14 @@ async function clerkGet(pathname, { clientJwt }) {
   } catch {
     /* non-JSON error page */
   }
-  return { status: res.status, ok: res.ok, json, text, rotatedJwt: bearerFrom(res) };
+  return {
+    status: res.status,
+    ok: res.ok,
+    json,
+    text,
+    clientJwt: clientCookieFrom(res),
+    rotatedJwt: bearerFrom(res),
+  };
 }
 
 function clerkErrorDetail(res) {
@@ -151,24 +158,30 @@ function clerkErrorDetail(res) {
   return err?.long_message || err?.message || res.text.slice(0, 200);
 }
 
-async function mintSessionJwt({ clientJwt, sessionId }) {
-  const res = await fetch(`${FAPI}/v1/client/sessions/${encodeURIComponent(sessionId)}/tokens`, {
-    method: "POST",
-    headers: clerkHeaders({ Cookie: `__client=${clientJwt}`, "Content-Type": "application/json" }),
-    body: "{}",
-    signal: AbortSignal.timeout(20000),
-  });
-  const text = await res.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    /* non-JSON */
+async function mintSessionJwt({ clientJwt, clientJwts = [], sessionId }) {
+  const candidates = [...new Set([clientJwt, ...clientJwts].filter(Boolean))];
+  let lastError = null;
+  for (const candidate of candidates) {
+    const res = await fetch(`${FAPI}/v1/client/sessions/${encodeURIComponent(sessionId)}/tokens`, {
+      method: "POST",
+      headers: clerkHeaders({ Cookie: `__client=${candidate}`, "Content-Type": "application/json" }),
+      body: "{}",
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* non-JSON */
+    }
+    if (res.ok && json?.jwt) {
+      return { jwt: json.jwt, clientJwt: candidate };
+    }
+    lastError = new Error(`Clerk token mint ${res.status}: ${text.slice(0, 200)}`);
+    if (res.status !== 401 && res.status !== 403) break;
   }
-  if (!res.ok || !json?.jwt) {
-    throw new Error(`Clerk token mint ${res.status}: ${text.slice(0, 200)}`);
-  }
-  return json.jwt;
+  throw lastError || new Error("Clerk token mint gagal");
 }
 
 // ------------------------------------------------------------- Capy API
@@ -268,7 +281,8 @@ async function finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus
   if (!reload.ok) {
     throw new Error(`Clerk sign_ins reload ${reload.status}: ${clerkErrorDetail(reload)}`);
   }
-  let clientJwt = reload.rotatedJwt || pending.clientJwt;
+  let clientJwt = reload.clientJwt || reload.rotatedJwt || pending.clientJwt;
+  const candidateJwts = [reload.clientJwt, reload.rotatedJwt, pending.clientJwt].filter(Boolean);
   const response = reload.json?.response || {};
   let sessionId = response.created_session_id || null;
   let client = reload.json?.client ?? reload.json?.meta?.client ?? null;
@@ -277,7 +291,8 @@ async function finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus
     if (!transfer.ok) {
       throw new Error(`Clerk sign_ups transfer ${transfer.status}: ${clerkErrorDetail(transfer)}`);
     }
-    clientJwt = transfer.rotatedJwt || clientJwt;
+    clientJwt = transfer.clientJwt || transfer.rotatedJwt || clientJwt;
+    candidateJwts.unshift(transfer.clientJwt, transfer.rotatedJwt);
     sessionId = transfer.json?.response?.created_session_id || null;
     client = transfer.json?.client ?? transfer.json?.meta?.client ?? client;
   }
@@ -288,14 +303,17 @@ async function finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus
   const userId = session?.user?.id || null;
   return finalizeCapyConnection({
     clientJwt,
+    candidateJwts: candidateJwts.filter(Boolean),
     sessionId,
     userId,
     reconnectConnectionId: pending.reconnectConnectionId,
   });
 }
 
-async function finalizeCapyConnection({ clientJwt, sessionId, userId = null, reconnectConnectionId = null }) {
-  const jwt = await mintSessionJwt({ clientJwt, sessionId });
+async function finalizeCapyConnection({ clientJwt, candidateJwts = [], sessionId, userId = null, reconnectConnectionId = null }) {
+  const minted = await mintSessionJwt({ clientJwt, clientJwts: candidateJwts, sessionId });
+  const jwt = minted.jwt;
+  clientJwt = minted.clientJwt;
   const me = await capyApiGet("/app/me", jwt);
   if (!me.ok) throw new Error(`api.capy.ai /app/me menjawab ${me.status}`);
   const orgsRes = await capyApiGet("/app/organizations", jwt);
