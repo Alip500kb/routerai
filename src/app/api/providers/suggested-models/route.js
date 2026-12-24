@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { FILTERS, FALLBACK_SUGGESTIONS } from "./filters.js";
+import { FILTERS, FALLBACK_SUGGESTIONS, fetchSuggestedModelsServer } from "./filters.js";
 import REGISTRY from "open-sse/providers/registry/index.js";
 import { getSyncedFreeCatalog, syncOneFreeCatalog, startFreeCatalogSync, filterByProbeCache } from "@/shared/services/freeCatalogSync.js";
 import { fetch as undiciFetch } from "undici";
@@ -57,6 +57,14 @@ async function serveSuggestedModels(request) {
 
   if (!url || !type) {
     return NextResponse.json({ error: "Missing url or type" }, { status: 400 });
+  }
+
+  // Capy's catalogue is per-account (Clerk session on the OAuth connection),
+  // so it resolves through the server-side resolver instead of the public
+  // undici fetch below; the result carries isFree/ads/unavailable.
+  if (type === "capy-free") {
+    const data = await fetchSuggestedModelsServer({ url, type });
+    return NextResponse.json({ data });
   }
 
   const filter = FILTERS[type];

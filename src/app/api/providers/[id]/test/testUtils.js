@@ -124,6 +124,36 @@ const OAUTH_TEST_CONFIG = {
       return { valid: true, message: usage?.plan || "ADCode connection verified" };
     },
   },
+  capy: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (connection) => {
+      try {
+        const { mintCapySessionJwt } = await import("open-sse/executors/capy.js");
+        const psd = connection.providerSpecificData || {};
+        const session = connection.accessToken && psd.sessionId
+          ? { sessionId: psd.sessionId, clientJwt: connection.accessToken, userId: psd.userId || null }
+          : null;
+        const jwt = await mintCapySessionJwt({ force: true, session });
+        const res = await fetch("https://api.capy.ai/app/me", {
+          headers: {
+            Authorization: `Bearer ${jwt}`,
+            Accept: "application/json",
+            Origin: "https://capy.ai",
+            "User-Agent": "capy-desktop/0.13.2",
+          },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          return { valid: false, error: `Capy /app/me answered ${res.status}`, refreshed: false };
+        }
+        const me = await res.json().catch(() => null);
+        return { valid: true, error: null, refreshed: false, message: me?.email || "Capy connection verified" };
+      } catch (err) {
+        return { valid: false, error: err?.message || "Capy connection test failed", refreshed: false };
+      }
+    },
+  },
   claude: { checkExpiry: true, refreshable: true },
   codex: {
     url: "https://chatgpt.com/backend-api/codex/responses",

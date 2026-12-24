@@ -17,6 +17,7 @@ import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+import { resolveCapyModelsCached } from "open-sse/services/capyModels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
 import { ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_IDE_VERSION } from "open-sse/providers/shared.js";
 import { fetchGeminiWebModels } from "open-sse/executors/gemini-web.js";
@@ -562,6 +563,37 @@ const PROVIDER_MODELS_CONFIG = {
         models: getStaticProviderModels("grok-cli"),
         warning: result.warning || "Grok CLI returned no live models; using static catalog.",
       };
+    },
+  },
+  capy: {
+    customResolver: async (connection) => {
+      try {
+        // Cached briefly so the provider page's live-catalog and picker
+        // lookups share one upstream /app/models call.
+        const models = await resolveCapyModelsCached(connection, { timeoutMs: 8000, ttlMs: 60_000 });
+        if (models.length > 0) {
+          return {
+            models: models.map((m) => ({
+              id: m.id,
+              name: m.name || m.id,
+              ...(Number.isFinite(m.contextLength) ? { contextLength: m.contextLength } : {}),
+              ...(Number.isFinite(m.maxOutput) ? { maxOutput: m.maxOutput } : {}),
+              ...(m.isFree === true ? { isFree: true } : {}),
+              ...(m.ads === true ? { ads: true } : {}),
+              ...(m.unavailable ? { unavailable: m.unavailable } : {}),
+            })),
+          };
+        }
+        return {
+          models: getStaticProviderModels("capy"),
+          warning: "Capy returned no live models; falling back to the registry catalog.",
+        };
+      } catch (error) {
+        return {
+          models: getStaticProviderModels("capy"),
+          warning: `Capy live models failed: ${error.message}`,
+        };
+      }
     },
   },
   "yuanbao-web": {

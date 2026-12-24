@@ -1,0 +1,401 @@
+// Capy OAuth — browser-tab login via Clerk (no Capy desktop app required).
+//
+// Capy has no public API key: the web/desktop app signs in through Clerk
+// (https://clerk.capy.ai) and calls https://api.capy.ai/app/* with a 60 s
+// session JWT minted from the Clerk session. This service runs the same
+// browser OAuth flow from xrouter:
+//
+//   1. POST /v1/client/sign_ins (form-encoded)
+//        strategy=oauth_google&redirect_url=<origin>/api/oauth/capy/callback
+//        &oidc_prompt=select_account
+//      -> external_verification_redirect_url (Google) + __client cookie
+//         (the Clerk client token, kept in the pending login file).
+//   2. The dashboard opens that URL in a browser tab. After Google sign-in
+//      Clerk redirects to <origin>/api/oauth/capy/callback with
+//      __clerk_status + rotating_token_nonce.
+//   3. GET /v1/client/sign_ins/<id>?rotating_token_nonce=... (Cookie __client)
+//      -> created_session_id + rotated client token (Authorization header).
+//      A transferable external account is completed with
+//      POST /v1/client/sign_ups { transfer: "true" }.
+//   4. The session is validated against api.capy.ai (/app/me,
+//      /app/organizations, /app/orgs/<org>/devices, .../worktrees) and saved
+//      as an OAuth connection:
+//
+//   accessToken            = Clerk clientJwt (minted into 60 s session JWTs by
+//                            the executor on every request)
+//   providerSpecificData   = { sessionId, userId, orgId, orgName, deviceId,
+//                              worktreeRoot, authMethod: "browser-oauth" }
+//
+// Nothing here reads ~/.config/Capy: the device and its worktrees come from
+// the Capy API.
+
+import fs from "node:fs";
+import path from "node:path";
+import {
+  createProviderConnection,
+  getProviderConnectionById,
+  updateProviderConnection,
+} from "@/models";
+import { getWritableDataDir } from "open-sse/utils/writableDataDir.js";
+
+const API = "https://api.capy.ai";
+const FAPI = "https://clerk.capy.ai";
+const ORIGIN = "https://capy.ai";
+const DESKTOP_UA = "capy-desktop/0.13.2";
+const CLERK_API_VERSION = "2026-08-20";
+const CLERK_JS_VERSION = "6.43.1";
+const CHROME_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const PENDING_TTL_MS = 15 * 60 * 1000;
+
+// ------------------------------------------------------------ pending login
+
+function pendingFile() {
+  return path.join(getWritableDataDir(), "capy-oauth-pending.json");
+}
+
+function readPending() {
+  try {
+    const data = JSON.parse(fs.readFileSync(pendingFile(), "utf8"));
+    if (!data || typeof data !== "object") return null;
+    if (Date.now() - Number(data.createdAt || 0) > PENDING_TTL_MS) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function writePending(pending) {
+  const file = pendingFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(pending), { mode: 0o600 });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+// ------------------------------------------------------------- Clerk FAPI
+
+function clerkHeaders(extra = {}) {
+  return {
+    Origin: ORIGIN,
+    "__clerk_api_version": CLERK_API_VERSION,
+    "_clerk_js_version": CLERK_JS_VERSION,
+    "_is_native": "1",
+    "User-Agent": CHROME_UA,
+    ...extra,
+  };
+}
+
+function clientCookieFrom(res) {
+  const cookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+  for (const raw of cookies) {
+    const match = /(?:^|,\s*)__client=([^;]+)/.exec(raw);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function bearerFrom(res) {
+  const raw = res.headers.get("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(raw);
+  return match ? match[1] : null;
+}
+
+async function clerkFormPost(pathname, form, { clientJwt = null } = {}) {
+  const headers = clerkHeaders({ "Content-Type": "application/x-www-form-urlencoded" });
+  if (clientJwt) headers.Cookie = `__client=${clientJwt}`;
+  const res = await fetch(`${FAPI}${pathname}`, {
+    method: "POST",
+    headers,
+    body: new URLSearchParams(form).toString(),
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* non-JSON error page */
+  }
+  return {
+    status: res.status,
+    ok: res.ok,
+    json,
+    text,
+    clientJwt: clientCookieFrom(res),
+    rotatedJwt: bearerFrom(res),
+  };
+}
+
+async function clerkGet(pathname, { clientJwt }) {
+  const res = await fetch(`${FAPI}${pathname}`, {
+    method: "GET",
+    headers: clerkHeaders({ Cookie: `__client=${clientJwt}`, Accept: "application/json" }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* non-JSON error page */
+  }
+  return { status: res.status, ok: res.ok, json, text, rotatedJwt: bearerFrom(res) };
+}
+
+function clerkErrorDetail(res) {
+  const err = res.json?.errors?.[0];
+  return err?.long_message || err?.message || res.text.slice(0, 200);
+}
+
+async function mintSessionJwt({ clientJwt, sessionId }) {
+  const res = await fetch(`${FAPI}/v1/client/sessions/${encodeURIComponent(sessionId)}/tokens`, {
+    method: "POST",
+    headers: clerkHeaders({ Cookie: `__client=${clientJwt}`, "Content-Type": "application/json" }),
+    body: "{}",
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* non-JSON */
+  }
+  if (!res.ok || !json?.jwt) {
+    throw new Error(`Clerk token mint ${res.status}: ${text.slice(0, 200)}`);
+  }
+  return json.jwt;
+}
+
+// ------------------------------------------------------------- Capy API
+
+async function capyApiGet(pathname, jwt, timeoutMs = 15000) {
+  const res = await fetch(`${API}${pathname}`, {
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      Accept: "application/json",
+      Origin: ORIGIN,
+      "User-Agent": DESKTOP_UA,
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* non-JSON error page */
+  }
+  return { ok: res.ok, status: res.status, json, text };
+}
+
+// ------------------------------------------------------------ browser login
+
+/**
+ * Start a Clerk OAuth sign-in for the dashboard's browser tab.
+ * Returns the Google sign-in URL + the pending sign-in id the modal polls.
+ */
+export async function startCapyBrowserLogin({ origin, reconnectConnectionId = null } = {}) {
+  const base = String(origin || "").replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(base)) {
+    const err = new Error("origin tidak valid untuk callback login Capy");
+    err.code = "CAPY_BAD_ORIGIN";
+    throw err;
+  }
+  const redirectUrl = `${base}/api/oauth/capy/callback`;
+  const res = await clerkFormPost("/v1/client/sign_ins", {
+    strategy: "oauth_google",
+    redirect_url: redirectUrl,
+    oidc_prompt: "select_account",
+  });
+  const response = res.json?.response;
+  const url = response?.first_factor_verification?.external_verification_redirect_url;
+  if (!res.ok || !response?.id || !url) {
+    throw new Error(`Clerk sign_ins ${res.status}: ${clerkErrorDetail(res)}`);
+  }
+  if (!res.clientJwt) {
+    throw new Error("Clerk sign_ins tidak mengembalikan cookie __client");
+  }
+  const pending = {
+    signInId: response.id,
+    clientJwt: res.clientJwt,
+    redirectUrl,
+    reconnectConnectionId: reconnectConnectionId ? String(reconnectConnectionId) : null,
+    createdAt: Date.now(),
+    status: "pending",
+    error: null,
+    result: null,
+  };
+  writePending(pending);
+  return { ok: true, signInId: pending.signInId, url, redirectUrl };
+}
+
+/**
+ * Finish the browser login from the Clerk callback (GET /api/oauth/capy/callback).
+ * Exchanges the callback params for a Clerk session, discovers org/device/
+ * worktree through the Capy API and saves the OAuth connection.
+ */
+export async function completeCapyBrowserLogin({ rotatingTokenNonce = null, clerkStatus = null, clerkErrorCode = null } = {}) {
+  const pending = readPending();
+  if (!pending || pending.status !== "pending") {
+    const err = new Error("Tidak ada login Capy yang sedang menunggu. Mulai lagi dari dashboard.");
+    err.code = "CAPY_NO_PENDING";
+    throw err;
+  }
+  try {
+    const result = await finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus, clerkErrorCode });
+    writePending({ ...pending, status: "completed", result, error: null });
+    return result;
+  } catch (err) {
+    writePending({ ...pending, status: "failed", error: err?.message || String(err) });
+    throw err;
+  }
+}
+
+async function finishCapyBrowserLogin(pending, { rotatingTokenNonce, clerkStatus, clerkErrorCode }) {
+  const transferable = clerkErrorCode === "external_account_exists" || clerkErrorCode === "external_account_not_found";
+  if (clerkStatus === "failed" && !transferable) {
+    throw new Error(`Login Google gagal (${clerkErrorCode || "unknown"})`);
+  }
+  const query = rotatingTokenNonce ? `?rotating_token_nonce=${encodeURIComponent(rotatingTokenNonce)}` : "";
+  const reload = await clerkGet(`/v1/client/sign_ins/${encodeURIComponent(pending.signInId)}${query}`, {
+    clientJwt: pending.clientJwt,
+  });
+  if (!reload.ok) {
+    throw new Error(`Clerk sign_ins reload ${reload.status}: ${clerkErrorDetail(reload)}`);
+  }
+  let clientJwt = reload.rotatedJwt || pending.clientJwt;
+  const response = reload.json?.response || {};
+  let sessionId = response.created_session_id || null;
+  let client = reload.json?.client ?? reload.json?.meta?.client ?? null;
+  if (!sessionId && response.first_factor_verification?.status === "transferable") {
+    const transfer = await clerkFormPost("/v1/client/sign_ups", { transfer: "true" }, { clientJwt });
+    if (!transfer.ok) {
+      throw new Error(`Clerk sign_ups transfer ${transfer.status}: ${clerkErrorDetail(transfer)}`);
+    }
+    clientJwt = transfer.rotatedJwt || clientJwt;
+    sessionId = transfer.json?.response?.created_session_id || null;
+    client = transfer.json?.client ?? transfer.json?.meta?.client ?? client;
+  }
+  if (!sessionId) {
+    throw new Error("Clerk tidak membuat sesi (created_session_id kosong)");
+  }
+  const session = client?.sessions?.find((s) => s?.id === sessionId) || client?.sessions?.[0] || null;
+  const userId = session?.user?.id || null;
+  return finalizeCapyConnection({
+    clientJwt,
+    sessionId,
+    userId,
+    reconnectConnectionId: pending.reconnectConnectionId,
+  });
+}
+
+async function finalizeCapyConnection({ clientJwt, sessionId, userId = null, reconnectConnectionId = null }) {
+  const jwt = await mintSessionJwt({ clientJwt, sessionId });
+  const me = await capyApiGet("/app/me", jwt);
+  if (!me.ok) throw new Error(`api.capy.ai /app/me menjawab ${me.status}`);
+  const orgsRes = await capyApiGet("/app/organizations", jwt);
+  const orgs = Array.isArray(orgsRes.json) ? orgsRes.json : [];
+  const preferredOrgId = me.json?.preferences?.preferredOrgId || null;
+  const org = orgs.find((o) => o?.id === preferredOrgId) || orgs[0] || null;
+
+  let device = null;
+  let worktreeRoot = "";
+  let modelCount = 0;
+  if (org?.id) {
+    const devicesRes = await capyApiGet(`/app/orgs/${encodeURIComponent(org.id)}/devices`, jwt);
+    const devices = Array.isArray(devicesRes.json) ? devicesRes.json : [];
+    device = devices.find((d) => d?.connected === true) || devices[0] || null;
+    if (device?.id) {
+      const wtRes = await capyApiGet(
+        `/app/orgs/${encodeURIComponent(org.id)}/devices/${encodeURIComponent(device.id)}/worktrees`,
+        jwt
+      );
+      const entries = Array.isArray(wtRes.json?.entries) ? wtRes.json.entries : [];
+      const active = entries.find((e) => e?.state === "active" && e?.root) || entries.find((e) => e?.root) || null;
+      worktreeRoot = active?.root || "";
+    }
+    const modelsRes = await capyApiGet(`/app/models?orgId=${encodeURIComponent(org.id)}`, jwt);
+    modelCount = Array.isArray(modelsRes.json) ? modelsRes.json.length : 0;
+  }
+
+  const email = me.json?.email || null;
+  const displayName = [me.json?.firstName, me.json?.lastName].filter(Boolean).join(" ") || email || "Capy";
+  const providerSpecificData = {
+    sessionId,
+    userId: userId || me.json?.id || null,
+    orgId: org?.id || null,
+    orgName: org?.name || "",
+    deviceId: device?.id || null,
+    worktreeRoot,
+    authMethod: "browser-oauth",
+  };
+
+  let connection;
+  if (reconnectConnectionId) {
+    const existing = await getProviderConnectionById(String(reconnectConnectionId));
+    if (!existing || existing.provider !== "capy") {
+      const err = new Error("Connection to reconnect not found for capy");
+      err.code = "RECONNECT_NOT_FOUND";
+      throw err;
+    }
+    connection = await updateProviderConnection(existing.id, {
+      accessToken: clientJwt,
+      email: email || existing.email || null,
+      displayName: displayName || existing.displayName || null,
+      providerSpecificData: { ...(existing.providerSpecificData || {}), ...providerSpecificData },
+      testStatus: "active",
+      lastError: null,
+      lastErrorAt: null,
+    });
+  } else {
+    connection = await createProviderConnection({
+      provider: "capy",
+      authType: "oauth",
+      accessToken: clientJwt,
+      refreshToken: null,
+      expiresAt: null,
+      email,
+      displayName,
+      providerSpecificData,
+      testStatus: "active",
+    });
+  }
+
+  return {
+    success: true,
+    connection: {
+      id: connection.id,
+      provider: connection.provider,
+      email: connection.email,
+      displayName: connection.displayName,
+      name: connection.name,
+    },
+    status: {
+      sessionId,
+      orgId: providerSpecificData.orgId,
+      orgName: providerSpecificData.orgName,
+      deviceId: providerSpecificData.deviceId,
+      worktreeRoot,
+      modelCount,
+    },
+  };
+}
+
+/** Pending login status for the dashboard modal (GET /api/oauth/capy?signInId=...). */
+export function getCapyBrowserLoginStatus(signInId = null) {
+  const pending = readPending();
+  if (!pending) return { ok: true, status: "idle" };
+  if (signInId && pending.signInId !== signInId) return { ok: true, status: "idle" };
+  return {
+    ok: true,
+    status: pending.status,
+    signInId: pending.signInId,
+    error: pending.error || null,
+    result: pending.result || null,
+  };
+}

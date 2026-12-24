@@ -8,7 +8,7 @@ import CustomCompatibleIcon from "@/shared/components/CustomCompatibleIcon";
 import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { getCustomLogo } from "@/shared/utils/providerLogo";
 import { buildStudioTargetIndex } from "@/shared/utils/studioModelVisibility";
-import { Card, Button, Badge, Input, Modal, CardSkeleton, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, XiaomiMimoAuthModal, IFlowCookieModal, GitLabAuthModal, AdcodeAuthModal, Toggle, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
+import { Card, Button, Badge, Input, Modal, CardSkeleton, OAuthModal, KiroOAuthWrapper, CursorAuthModal, ZedAuthModal, XiaomiMimoAuthModal, IFlowCookieModal, GitLabAuthModal, AdcodeAuthModal, CapyAuthModal, CapyDeviceCard, Toggle, Select, EditConnectionModal, NoAuthProxyCard, ConfirmModal } from "@/shared/components";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, WEB_COOKIE_PROVIDERS, getProviderAlias, resolveProviderId, isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -190,7 +190,7 @@ export default function ProviderDetailPage() {
   const supportsReconnect = isOAuth && !RECONNECT_UNSUPPORTED_PROVIDERS.has(providerId);
   const isFreeNoAuth = !!(FREE_PROVIDERS[providerId]?.noAuth || AI_PROVIDERS[providerId]?.noAuth);
   const staticModels = getModelsByProviderId(providerId);
-  const models = (providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web") && liveModels.length > 0
+  const models = (providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web" || providerId === "capy") && liveModels.length > 0
     ? liveModels
     : staticModels;
   const providerAlias = getProviderAlias(providerId);
@@ -206,6 +206,7 @@ export default function ProviderDetailPage() {
     : (providerId === "opencode-go" || providerId === "opencode-zen") ? "OpenCode Console Sign-in"
     : providerId === "xiaomi-mimo" ? "MiMo Account Login"
     : providerId === "adcode" ? "Connect ADCode Account"
+    : providerId === "capy" ? "Connect Capy Account"
     : "OAuth";
   const apiKeyConnectionLabel =
     providerId === "xai" ? "xAI API Key"
@@ -548,7 +549,7 @@ export default function ProviderDetailPage() {
   // connection list changes - no polling, no loop.
   // Cursor path is statement-identical to before; zed adds error surfacing.
   useEffect(() => {
-    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web";
+    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "antigravity" || providerId === "gemini-web" || providerId === "chatgpt-web" || providerId === "capy";
     if (!isLiveCatalog) {
       setLiveModels([]);
       return;
@@ -1957,6 +1958,9 @@ export default function ProviderDetailPage() {
       {/* Per-provider user overrides (custom headers / connect timeout) */}
       <CustomConfigCard providerId={providerId} />
 
+      {/* Capy headless device (runs jams without the Capy desktop app) */}
+      {providerId === "capy" && <CapyDeviceCard />}
+
       {/* Models */}
       <Card>
         <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -2037,7 +2041,15 @@ export default function ProviderDetailPage() {
       {bulkActionModal}
 
       {/* Modals */}
-      {providerId === "kiro" ? (
+      {providerId === "capy" ? (
+        <CapyAuthModal
+          isOpen={showOAuthModal}
+          providerInfo={providerInfo}
+          reconnectConnectionId={reconnectConnectionId}
+          onSuccess={handleOAuthSuccess}
+          onClose={closeOAuthModal}
+        />
+      ) : providerId === "kiro" ? (
         <KiroOAuthWrapper
           isOpen={showOAuthModal}
           providerInfo={providerInfo}

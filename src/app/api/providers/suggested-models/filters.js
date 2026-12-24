@@ -254,8 +254,56 @@ const liveCache = new Map(); // `${url}\0${type}` -> { data, expiresAt }
 // discarded instead of cached, so the next request retries clean.
 const SERVER_CEILING_MS = 1800;
 
+// Capy's catalogue is per-account (Clerk session on the OAuth connection), so
+// the public undici fetch below cannot read it. The `capy-free` type resolves
+// through the same live resolver the provider page uses; the result carries
+// `isFree`/`ads`/`unavailable` so the picker shows the free-with-ads DeepSeek
+// and GLM models only where this IP/region qualifies.
+async function fetchCapySuggestedModels() {
+  const key = "capy\0capy-free";
+  const hit = liveCache.get(key);
+  if (hit && Date.now() < hit.expiresAt) return hit.data;
+  let data = [];
+  try {
+    const [{ getProviderConnections }, { resolveCapyModelsCached }] = await Promise.all([
+      import("@/lib/db/repos/connectionsRepo.js"),
+      import("open-sse/services/capyModels.js"),
+    ]);
+    const conns = await getProviderConnections({ provider: "capy", isActive: true });
+    const conn = Array.isArray(conns) ? conns[0] : null;
+    if (conn) {
+      const models = await resolveCapyModelsCached(conn, { timeoutMs: 4000 });
+      if (Array.isArray(models) && models.length > 0) {
+        data = models.map((m) => ({
+          id: m.id,
+          name: m.name || m.id,
+          isFree: m.isFree === true,
+          ...(m.ads ? { ads: true } : {}),
+          ...(m.unavailable ? { unavailable: m.unavailable } : {}),
+          ...(Number.isFinite(m.contextLength) ? { contextLength: m.contextLength } : {}),
+        }));
+      }
+    }
+  } catch {
+    /* fall back to the registry seed */
+  }
+  if (data.length === 0) {
+    const { CAPY_CATALOG } = await import("open-sse/providers/capyCatalog.js");
+    data = CAPY_CATALOG.map((m) => ({
+      id: m.id,
+      name: m.name,
+      isFree: m.free === true,
+      ...(m.ads ? { ads: true } : {}),
+      contextLength: m.context,
+    }));
+  }
+  liveCache.set(key, { data, expiresAt: Date.now() + LIVE_CACHE_TTL_MS });
+  return data;
+}
+
 export async function fetchSuggestedModelsServer(fetcher) {
   if (!fetcher?.url || !fetcher?.type) return [];
+  if (fetcher.type === "capy-free") return fetchCapySuggestedModels();
   const filter = FILTERS[fetcher.type];
   if (!filter) return [];
 

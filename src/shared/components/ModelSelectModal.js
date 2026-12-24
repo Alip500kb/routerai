@@ -384,7 +384,7 @@ export default function ModelSelectModal({
           const seen = new Set([...aliasModels, ...registeredLlms].map((m) => m.value));
           const hardcoded = getModelsByProviderId(providerId)
             .filter((m) => !getModelKind(m) || getModelKind(m) === "llm")
-            .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m), isFree: m.isFree }))
+            .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m), isFree: m.isFree, ads: m.ads }))
             .filter((m) => !seen.has(m.value));
           const liveCatalog = freeCatalogModels[providerId];
           if (Array.isArray(liveCatalog) && liveCatalog.length > 0) {
@@ -399,7 +399,7 @@ export default function ModelSelectModal({
           }
           const liveFreeRows = (liveCatalog || [])
             .filter((m) => m?.id && m?.isFree === true && !getModelKind(m))
-            .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, isFree: true }))
+            .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, isFree: true, ads: m.ads }))
             .filter((m) => !seen.has(m.value) && !hardcoded.some((h) => h.value === m.value));
           hardcoded.push(...liveFreeRows);
           combined = [...registeredLlms, ...aliasModels.filter((m) => !registeredLlms.some((registered) => registered.value === m.value)), ...hardcoded];
@@ -1098,8 +1098,11 @@ export default function ModelSelectModal({
 
                           <div className="flex items-center gap-1 shrink-0">
                             {model.isFree && (
-                              <span className="text-[9px] font-bold text-success bg-success-bg px-1.5 py-0.5 rounded leading-none">
-                                FREE
+                              <span
+                                className="text-[9px] font-bold text-success bg-success-bg px-1.5 py-0.5 rounded leading-none"
+                                title={model.ads ? "Free with ads" : undefined}
+                              >
+                                {model.ads ? "FREE ADS" : "FREE"}
                               </span>
                             )}
                             {model.isCustom && (

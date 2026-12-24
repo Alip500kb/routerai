@@ -87,6 +87,26 @@ function startAutoBackupFromCustomServer() {
     });
 }
 
+let capyDeviceStarted = false;
+function startCapyHeadlessDeviceFromCustomServer() {
+  if (capyDeviceStarted) return;
+  capyDeviceStarted = true;
+  const candidates = [
+    path.join(__dirname, "open-sse", "services", "capyDevice", "index.js"),
+    path.join(__dirname, "..", "open-sse", "services", "capyDevice", "index.js"),
+  ];
+  const modPath = candidates.find((p) => fs.existsSync(p));
+  if (!modPath) return;
+  import(pathToFileURL(modPath).href)
+    .then((m) => {
+      m.installHeadlessDeviceController({ log: console });
+      m.ensureHeadlessDeviceStarted({ log: console });
+    })
+    .catch((e) => {
+      console.error("[CapyDevice] start failed:", e && e.message ? e.message : e);
+    });
+}
+
 let dbMaintenanceStarted = false;
 function startDatabaseMaintenanceFromCustomServer() {
   if (dbMaintenanceStarted) return;
@@ -505,6 +525,7 @@ http.createServer = (...args) => {
     startBackgroundTokenRefreshFromCustomServer();
     startAutoBackupFromCustomServer();
     startDatabaseMaintenanceFromCustomServer();
+    startCapyHeadlessDeviceFromCustomServer();
   });
   const origEmit = server.emit;
   // JBR 25 sends h2c upgrades that the HTTP/1.1 server would otherwise close.

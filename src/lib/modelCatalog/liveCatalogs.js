@@ -32,6 +32,7 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+import { resolveCapyModels } from "open-sse/services/capyModels.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 
@@ -146,6 +147,11 @@ const LIVE_MODEL_RESOLVERS = {
       providerSpecificData: conn.providerSpecificData || {},
     }, { log: console });
     return result?.models?.length ? { models: result.models } : null;
+  },
+  // Capy: GET /app/models?orgId= with the OAuth connection's Clerk session.
+  capy: async (conn) => {
+    const models = await resolveCapyModels(conn, { timeoutMs: 8000 });
+    return models.length ? { models } : null;
   },
   // Tencent Yuanbao Web: the live catalogue is POST /api/agent/model/list
   // (hy_user/hy_token cookie, no signature needed). The registry seed carries

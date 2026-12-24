@@ -36,6 +36,8 @@ export { default as XiaomiMimoAuthModal } from "./XiaomiMimoAuthModal";
 export { default as IFlowCookieModal } from "./IFlowCookieModal";
 export { default as GitLabAuthModal } from "./GitLabAuthModal";
 export { default as AdcodeAuthModal } from "./AdcodeAuthModal";
+export { default as CapyAuthModal } from "./CapyAuthModal";
+export { default as CapyDeviceCard } from "./CapyDeviceCard";
 export { default as EditConnectionModal } from "./EditConnectionModal";
 export { default as AddCustomEmbeddingModal } from "./AddCustomEmbeddingModal";
 export { default as NoAuthProxyCard } from "./NoAuthProxyCard";

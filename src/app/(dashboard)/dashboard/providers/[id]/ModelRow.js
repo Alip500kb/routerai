@@ -28,8 +28,11 @@ export default function ModelRow({ model, fullModel, alias, copied, onCopy, test
           <div className="flex min-w-0 items-center gap-1.5">
             <code className="max-w-[70vw] truncate rounded bg-sidebar px-1 py-0.5 font-mono text-[10.5px] text-text-muted sm:max-w-[300px]">{displayModel}</code>
             {isFree && (
-              <span className="shrink-0 text-[9px] font-bold text-success bg-success-bg px-1.5 py-0.5 rounded leading-none">
-                FREE
+              <span
+                className="shrink-0 text-[9px] font-bold text-success bg-success-bg px-1.5 py-0.5 rounded leading-none"
+                title={model.ads ? "Free with ads" : undefined}
+              >
+                {model.ads ? "FREE ADS" : "FREE"}
               </span>
             )}
           </div>

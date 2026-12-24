@@ -24,6 +24,7 @@ import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { getLiveCatalogSnapshot, requestLiveCatalogRefresh } from "@/lib/modelCatalog/liveCatalogs.js";
 import { resolveYuanbaoModels } from "open-sse/services/yuanbaoModels.js";
+import { resolveCapyModelsCached } from "open-sse/services/capyModels.js";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -308,6 +309,36 @@ async function getYuanbaoLiveModelIds(conn) {
   return null;
 }
 
+// Capy publishes the account's catalogue from GET /app/models?orgId= with the
+// desktop client's feature header. That call is what tells us whether this
+// IP/region qualifies for the free-with-ads DeepSeek/GLM models (`ads: true`
+// with no `unavailable`); region-locked ones come back `unavailable: "region"`
+// and are not free. Cached per connection for 10 minutes; a failed refresh
+// falls back to the registry seed.
+const CAPY_CATALOG_TTL_MS = 10 * 60 * 1000;
+const capyCatalogCache = new Map(); // connection id -> { ids, byId, expiresAt }
+
+async function getCapyLiveCatalog(conn) {
+  const key = conn?.id || "capy";
+  const hit = capyCatalogCache.get(key);
+  if (hit && Date.now() < hit.expiresAt) return hit;
+  try {
+    const models = await resolveCapyModelsCached(conn, { timeoutMs: 4000 });
+    if (Array.isArray(models) && models.length > 0) {
+      const entry = {
+        ids: models.map((m) => m.id).filter(Boolean),
+        byId: new Map(models.map((m) => [m.id, m])),
+        expiresAt: Date.now() + CAPY_CATALOG_TTL_MS,
+      };
+      capyCatalogCache.set(key, entry);
+      return entry;
+    }
+  } catch {
+    /* fall back to the registry seed */
+  }
+  return null;
+}
+
 const modelsCache = new Map();
 const CACHE_TTL_MS = 60 * 1000; // 60s cache
 
@@ -565,6 +596,13 @@ export async function buildModelsList(kindFilter, options = {}) {
         if (liveIds?.length) rawModelIds = liveIds;
       }
 
+      // Capy: the account's own catalogue replaces the seed and decides which
+      // free-with-ads models are eligible in this region.
+      const capyLive = providerId === "capy" && !hasExplicitEnabledModels
+        ? await getCapyLiveCatalog(conn)
+        : null;
+      if (capyLive?.ids?.length) rawModelIds = capyLive.ids;
+
       // Config-driven live catalog override (e.g. Kiro returns dynamic
       // -thinking/-agentic variants per account). On failure, fall back to
       // whatever rawModelIds already holds.
@@ -651,6 +689,14 @@ export async function buildModelsList(kindFilter, options = {}) {
           object: "model",
           owned_by: outputAlias,
         };
+        if (providerId === "capy") {
+          const liveEntry = capyLive?.byId?.get(modelId);
+          const staticEntry = providerModels.find((m) => m.id === modelId);
+          const free = liveEntry ? liveEntry.isFree === true : staticEntry?.isFree === true;
+          const ads = liveEntry ? liveEntry.ads === true : staticEntry?.ads === true;
+          if (free) model.is_free = true;
+          if (ads) model.ads = true;
+        }
         // Live-catalog resolvers (kiro/qoder/github/clinepass) mostly only return
         // { id, name } — no per-model capability data. Fall back to the same
         // pattern-matched capabilities the dashboard uses (useModelCaps.js) so
