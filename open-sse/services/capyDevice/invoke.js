@@ -158,10 +158,13 @@ export function createInvokeRouter({ registry, tunnel, runHandler, log = null, m
       payload.params && typeof payload.params === "object" && !Array.isArray(payload.params)
         ? payload.params
         : {};
-    const cwd =
-      typeof payload.cwd === "string" && payload.cwd.length > 0
-        ? path.resolve(workspaceRoot, payload.cwd)
-        : workspaceRoot;
+    let cwd = workspaceRoot;
+    if (typeof payload.cwd === "string" && payload.cwd.length > 0) {
+      const resolvedCwd = path.resolve(workspaceRoot, payload.cwd);
+      const rel = path.relative(workspaceRoot, resolvedCwd);
+      const inside = rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+      if (inside) cwd = resolvedCwd;
+    }
 
     logLine("invoke", { handler, invocationId, cwd, mode, params });
     let result;
