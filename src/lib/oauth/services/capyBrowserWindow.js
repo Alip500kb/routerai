@@ -5,18 +5,22 @@
 // in their normal browser profile), and the Capy desktop app avoids that by
 // opening its SSO flow in its own Electron partition. xrouter does the same
 // with a dedicated browser profile: the login window has no Clerk cookies, so
-// Clerk redirects to the allowlisted `capy://app/` deep link. The window is
-// launched with remote debugging enabled and a CDP watcher (capyCdpWatcher.js)
-// captures that redirect before the browser follows it, so the login finishes
-// without an external-protocol dialog or an OS protocol handler. The profile
-// persists, so the Google session is reused on later logins.
+// Clerk redirects to the allowlisted `capy://app/` deep link, which xrouter's
+// registered protocol handler relays to its own callback route.
+//
+// The window is launched WITHOUT remote debugging: Chromium sets
+// navigator.webdriver when a DevTools port is open, and Google refuses sign-in
+// in such browsers ("This browser or app may not be secure"). Instead, the
+// profile's Preferences are pre-seeded with the `capy://` origin exemption for
+// Clerk's callback origin, so the browser follows the deep link without an
+// external-protocol permission dialog. The profile persists, so the Google
+// session is reused on later logins.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { getWritableDataDir } from "open-sse/utils/writableDataDir.js";
-import { watchCapyLoginWindow } from "./capyCdpWatcher.js";
 
 const CHROMIUM_BROWSERS = [
   "brave-browser",
@@ -29,6 +33,9 @@ const CHROMIUM_BROWSERS = [
   "microsoft-edge-stable",
   "vivaldi",
 ];
+
+/** Origin of the Clerk endpoint that redirects to the `capy://app/` deep link. */
+export const CAPY_CALLBACK_ORIGIN = "https://clerk.capy.ai";
 
 let activeLoginWindow = null;
 
@@ -67,9 +74,43 @@ export function buildCapyLoginWindowArgs(url, { profileDir }) {
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-session-crashed-bubble",
-    "--remote-debugging-port=0",
-    "--remote-allow-origins=*",
   ];
+}
+
+/**
+ * Pre-seed the dedicated profile so the browser treats `capy://` launches from
+ * Clerk's callback origin as already allowed (no external-protocol dialog).
+ * Mirrors the `protocol_handler.allowed_origin_protocol_pairs` pref Chromium
+ * writes when the user ticks "always allow" in that dialog.
+ */
+export function seedCapyLoginProfilePrefs(profileDir, { origin = CAPY_CALLBACK_ORIGIN } = {}) {
+  try {
+    const defaultDir = path.join(profileDir, "Default");
+    fs.mkdirSync(defaultDir, { recursive: true });
+    const prefsFile = path.join(defaultDir, "Preferences");
+    let prefs = {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(prefsFile, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prefs = parsed;
+    } catch {
+      /* missing or unreadable prefs: start fresh */
+    }
+    const protocolHandler =
+      prefs.protocol_handler && typeof prefs.protocol_handler === "object" ? prefs.protocol_handler : {};
+    const pairs =
+      protocolHandler.allowed_origin_protocol_pairs &&
+      typeof protocolHandler.allowed_origin_protocol_pairs === "object"
+        ? protocolHandler.allowed_origin_protocol_pairs
+        : {};
+    const originEntry = pairs[origin] && typeof pairs[origin] === "object" ? pairs[origin] : {};
+    pairs[origin] = { ...originEntry, capy: true };
+    protocolHandler.allowed_origin_protocol_pairs = pairs;
+    prefs.protocol_handler = protocolHandler;
+    fs.writeFileSync(prefsFile, JSON.stringify(prefs));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Close the login window opened by a previous login attempt, if any. */
@@ -84,19 +125,15 @@ export function closeActiveCapyLoginWindow() {
 }
 
 /**
- * Open the Capy login URL in a dedicated browser window (separate profile) and
- * watch it over CDP for the Clerk OAuth callback redirect. Returns
- * { opened: false, reason } when no Chromium browser or display is available
- * so the caller can fall back to a normal browser tab.
+ * Open the Capy login URL in a dedicated browser window (separate profile).
+ * Returns { opened: false, reason } when no Chromium browser or display is
+ * available so the caller can fall back to a normal browser tab.
  */
 export function openCapyLoginWindow(url, {
   profileDir = capyLoginProfileDir(),
   env = process.env,
   findBrowser = findChromiumBrowser,
   spawnFn = spawn,
-  onDeepLink = null,
-  watchFn = watchCapyLoginWindow,
-  closeDelayMs = 1500,
 } = {}) {
   if (!url) return { opened: false, reason: "missing-url" };
   if (!env.DISPLAY && !env.WAYLAND_DISPLAY) return { opened: false, reason: "no-display" };
@@ -104,12 +141,7 @@ export function openCapyLoginWindow(url, {
   if (!browser) return { opened: false, reason: "no-browser" };
   closeActiveCapyLoginWindow();
   try {
-    fs.mkdirSync(profileDir, { recursive: true });
-    try {
-      fs.rmSync(path.join(profileDir, "DevToolsActivePort"), { force: true });
-    } catch {
-      /* best effort */
-    }
+    seedCapyLoginProfilePrefs(profileDir);
     const child = spawnFn(browser.path, buildCapyLoginWindowArgs(url, { profileDir }), {
       detached: true,
       stdio: "ignore",
@@ -117,10 +149,8 @@ export function openCapyLoginWindow(url, {
     });
     if (child && typeof child.unref === "function") child.unref();
 
-    let watcher = null;
     const handle = {
       close: () => {
-        watcher?.close();
         try {
           process.kill(-child.pid, "SIGTERM");
         } catch {
@@ -135,21 +165,8 @@ export function openCapyLoginWindow(url, {
     };
     activeLoginWindow = handle;
 
-    if (typeof watchFn === "function") {
-      watcher = watchFn({ profileDir, onDeepLink });
-      Promise.resolve(watcher.ready)
-        .then((info) => {
-          if (!info?.attached) return;
-          watcher.done.then((result) => {
-            if (!result?.captured) return;
-            setTimeout(() => handle.close(), closeDelayMs);
-          });
-        })
-        .catch(() => {});
-    }
     if (child && typeof child.on === "function") {
       child.on("exit", () => {
-        watcher?.close();
         if (activeLoginWindow === handle) activeLoginWindow = null;
       });
     }

@@ -84,7 +84,7 @@ case "$url" in
       *__clerk_status*|*rotating_token_nonce*)
         if [ -x "$CURL" ] || command -v "$CURL" >/dev/null 2>&1; then
           TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null)
-          if "$CURL" -fsS -m 20 -H "x-9r-cli-token: $TOKEN" ${shellSingleQuote(callback)}"?$query" >/dev/null 2>&1; then
+          if "$CURL" -sS -m 20 -o /dev/null -H "x-9r-cli-token: $TOKEN" ${shellSingleQuote(callback)}"?$query" >/dev/null 2>&1; then
             exit 0
           fi
         fi

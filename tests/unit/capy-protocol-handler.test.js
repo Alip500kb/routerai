@@ -45,7 +45,7 @@ describe("buildCapyHandlerScript", () => {
     expect(script).toContain("http://127.0.0.1:20128/api/oauth/capy/callback");
     expect(script).toContain("capy://app|capy://app/*");
     expect(script).toContain("*__clerk_status*|*rotating_token_nonce*");
-    expect(script).toContain("-fsS -m 20");
+    expect(script).toContain("-sS -m 20 -o /dev/null");
     expect(script).toContain('x-9r-cli-token: $TOKEN');
   });
 

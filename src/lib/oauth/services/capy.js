@@ -274,15 +274,7 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     const parsed = new URL(base);
     const local = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
     if (local) {
-      loginWindow = openCapyLoginWindow(url, {
-        onDeepLink: async (params) => {
-          try {
-            await completeCapyBrowserLogin(params);
-          } catch {
-            /* pending status records the failure */
-          }
-        },
-      });
+      loginWindow = openCapyLoginWindow(url);
     }
   } catch {
     /* fall back to a normal browser tab */

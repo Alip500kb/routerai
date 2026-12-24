@@ -161,6 +161,9 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
                   ? "Jendela browser xrouter sudah dibuka dengan profil terpisah. Selesaikan login Google di jendela itu — tab ini akan tersambung otomatis."
                   : "Selesaikan login Google di tab yang sudah dibuka — tab ini akan tersambung otomatis."}
               </p>
+              <p className="text-xs text-text-muted mt-2">
+                Jika browser menanyakan izin membuka xrouter, centang &quot;Selalu izinkan&quot; lalu klik Buka.
+              </p>
             </div>
 
             <div className="flex gap-2">
