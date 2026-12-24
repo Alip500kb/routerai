@@ -16,6 +16,7 @@ import { Modal, Button } from "@/shared/components";
 export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectionId, onSuccess, onClose }) {
   const [phase, setPhase] = useState("idle"); // idle | waiting | error
   const [authUrl, setAuthUrl] = useState(null);
+  const [windowOpened, setWindowOpened] = useState(false);
   const [error, setError] = useState(null);
 
   const onSuccessRef = useRef(onSuccess);
@@ -65,6 +66,7 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
         openedRef.current = true;
         setPhase("idle");
         setAuthUrl(null);
+        setWindowOpened(false);
         setError(null);
       }
       return;
@@ -73,6 +75,7 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
     stopPolling();
     setPhase("idle");
     setAuthUrl(null);
+    setWindowOpened(false);
     setError(null);
   }, [isOpen, stopPolling]);
 
@@ -96,7 +99,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
         throw new Error(data.error || "Gagal memulai login Capy");
       }
       setAuthUrl(data.url);
-      window.open(data.url, "_blank");
+      setWindowOpened(Boolean(data.windowOpened));
+      if (!data.windowOpened) window.open(data.url, "_blank");
       startPolling(data.signInId);
     } catch (err) {
       setError(err?.message || "Gagal memulai login Capy");
@@ -124,9 +128,9 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
                 <span className="text-sm font-semibold">Login lewat tab browser</span>
               </div>
               <p className="text-xs text-text-muted">
-                xrouter membuka tab browser untuk login Google (Clerk) seperti aplikasi Capy. Setelah login,
-                browser akan menanyakan untuk membuka <b>xrouter</b> — klik Buka/Open. Koneksi Capy tersimpan
-                otomatis — tidak perlu aplikasi Capy desktop atau file sesi desktop.
+                xrouter membuka jendela browser khusus untuk login Google (Clerk) seperti aplikasi Capy.
+                Setelah login, browser akan menanyakan untuk membuka <b>xrouter</b> — klik Buka/Open. Koneksi
+                Capy tersimpan otomatis — tidak perlu aplikasi Capy desktop atau file sesi desktop.
               </p>
             </div>
 
@@ -149,15 +153,18 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
                   progress_activity
                 </span>
               </div>
-              <p className="text-sm font-medium">Menunggu login di tab browser...</p>
+              <p className="text-sm font-medium">
+                {windowOpened ? "Menunggu login di jendela browser xrouter..." : "Menunggu login di tab browser..."}
+              </p>
               <p className="text-xs text-text-muted mt-2">
-                Selesaikan login Google di tab yang sudah dibuka, lalu klik <b>Buka/Open</b> saat browser
-                menanyakan untuk membuka xrouter. Tab ini akan tersambung otomatis.
+                {windowOpened
+                  ? "Jendela browser xrouter sudah dibuka dengan profil terpisah. Login Google di jendela itu, lalu klik Buka/Open saat browser menanyakan untuk membuka xrouter. Tab ini akan tersambung otomatis."
+                  : "Selesaikan login Google di tab yang sudah dibuka, lalu klik Buka/Open saat browser menanyakan untuk membuka xrouter. Tab ini akan tersambung otomatis."}
               </p>
             </div>
 
             <div className="flex gap-2">
-              {authUrl && (
+              {authUrl && !windowOpened && (
                 <a
                   href={authUrl}
                   target="_blank"

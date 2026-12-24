@@ -42,6 +42,7 @@ import {
 import { getWritableDataDir } from "open-sse/utils/writableDataDir.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { CAPY_OAUTH_REDIRECT_URL, ensureCapyProtocolHandler } from "./capyProtocolHandler.js";
+import { openCapyLoginWindow } from "./capyBrowserWindow.js";
 
 const API = "https://api.capy.ai";
 const FAPI = "https://clerk.capy.ai";
@@ -268,12 +269,21 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     result: null,
   };
   writePending(pending);
+  let loginWindow = { opened: false, reason: "remote-origin" };
+  try {
+    const parsed = new URL(base);
+    const local = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(parsed.hostname);
+    if (local) loginWindow = openCapyLoginWindow(url);
+  } catch {
+    /* fall back to a normal browser tab */
+  }
   return {
     ok: true,
     signInId: pending.signInId,
     url,
     redirectUrl,
     handlerRegistered: handler?.registered === true,
+    windowOpened: loginWindow?.opened === true,
   };
 }
 
