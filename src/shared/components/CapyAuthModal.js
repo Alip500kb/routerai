@@ -129,8 +129,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
               </div>
               <p className="text-xs text-text-muted">
                 xrouter membuka jendela browser khusus untuk login Google (Clerk) seperti aplikasi Capy.
-                Setelah login, browser akan menanyakan untuk membuka <b>xrouter</b> — klik Buka/Open. Koneksi
-                Capy tersimpan otomatis — tidak perlu aplikasi Capy desktop atau file sesi desktop.
+                Setelah login, koneksi Capy tersimpan otomatis — tidak perlu aplikasi Capy desktop atau
+                file sesi desktop.
               </p>
             </div>
 
@@ -158,8 +158,8 @@ export default function CapyAuthModal({ isOpen, providerInfo, reconnectConnectio
               </p>
               <p className="text-xs text-text-muted mt-2">
                 {windowOpened
-                  ? "Jendela browser xrouter sudah dibuka dengan profil terpisah. Login Google di jendela itu, lalu klik Buka/Open saat browser menanyakan untuk membuka xrouter. Tab ini akan tersambung otomatis."
-                  : "Selesaikan login Google di tab yang sudah dibuka, lalu klik Buka/Open saat browser menanyakan untuk membuka xrouter. Tab ini akan tersambung otomatis."}
+                  ? "Jendela browser xrouter sudah dibuka dengan profil terpisah. Selesaikan login Google di jendela itu — tab ini akan tersambung otomatis."
+                  : "Selesaikan login Google di tab yang sudah dibuka — tab ini akan tersambung otomatis."}
               </p>
             </div>
 
