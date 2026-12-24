@@ -5,18 +5,24 @@
 // session JWT minted from the Clerk session. This service runs the same
 // browser OAuth flow from xrouter:
 //
-//   1. POST /v1/client/sign_ins (form-encoded)
+//   1. POST /v1/client/sign_ins?_is_native=1&__clerk_api_version=...&_clerk_js_version=...
+//        Origin: capy://app
 //        strategy=oauth_google&redirect_url=capy://app/&oidc_prompt=select_account
-//      -> external_verification_redirect_url (Google) + __client cookie
-//         (the Clerk client token, kept in the pending login file).
+//      -> external_verification_redirect_url (Google) + rotated client token
+//         in the Authorization response header (kept in the pending login
+//         file). This is Clerk's native-client flow, the same one the Capy
+//         desktop app uses; cookie mode cannot complete the browser callback
+//         because the browser has no __client cookie.
 //      Clerk only redirects to allowlisted URLs and the Capy instance only
 //      allowlists the desktop app's `capy://app/` scheme, so xrouter registers
 //      itself as the `capy://` protocol handler (capyProtocolHandler.js).
-//   2. The dashboard opens that URL in a browser tab. After Google sign-in
-//      Clerk redirects to capy://app/?__clerk_status=...&rotating_token_nonce=...
-//      and the browser hands that deep link to xrouter's handler, which relays
-//      it to GET /api/oauth/capy/callback.
-//   3. GET /v1/client/sign_ins/<id>?rotating_token_nonce=... (Cookie __client)
+//   2. The dashboard opens that URL in a dedicated browser window. After
+//      Google sign-in Clerk redirects to
+//      capy://app/?__clerk_status=...&rotating_token_nonce=... and the browser
+//      hands that deep link to xrouter's handler, which relays it to
+//      GET /api/oauth/capy/callback.
+//   3. GET /v1/client/sign_ins/<id>?rotating_token_nonce=... (native flow,
+//      Authorization: Bearer <clientJwt>)
 //      -> created_session_id + rotated client token (Authorization header).
 //      A transferable external account is completed with
 //      POST /v1/client/sign_ups { transfer: "true" }.
@@ -43,6 +49,7 @@ import { getWritableDataDir } from "open-sse/utils/writableDataDir.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { CAPY_OAUTH_REDIRECT_URL, ensureCapyProtocolHandler } from "./capyProtocolHandler.js";
 import { openCapyLoginWindow } from "./capyBrowserWindow.js";
+import { readDeviceCredentials } from "open-sse/services/capyDevice/enroll.js";
 
 const API = "https://api.capy.ai";
 const FAPI = "https://clerk.capy.ai";
@@ -83,16 +90,30 @@ function writePending(pending) {
 }
 
 // ------------------------------------------------------------- Clerk FAPI
+//
+// Clerk's native-client flow, the same one the Capy desktop app uses: every
+// Frontend API request carries `_is_native=1` + the API/JS versions as query
+// params, `Origin: capy://app`, and the client token as
+// `Authorization: Bearer <clientJwt>`. The rotated client token comes back in
+// the response `Authorization` header. Cookie mode (`__client` cookie +
+// `Origin: https://capy.ai`) cannot complete the browser OAuth callback: the
+// browser has no `__client` cookie, so Clerk answers the callback with
+// `__clerk_status=failed` and no error code.
+
+const CLERK_ORIGIN = "capy://app";
+const CLERK_NATIVE_QUERY = `_is_native=1&__clerk_api_version=${CLERK_API_VERSION}&_clerk_js_version=${CLERK_JS_VERSION}`;
 
 function clerkHeaders(extra = {}) {
   return {
-    Origin: ORIGIN,
-    "__clerk_api_version": CLERK_API_VERSION,
-    "_clerk_js_version": CLERK_JS_VERSION,
-    "_is_native": "1",
+    Origin: CLERK_ORIGIN,
     "User-Agent": CHROME_UA,
     ...extra,
   };
+}
+
+function clerkNativeUrl(pathname) {
+  const sep = pathname.includes("?") ? "&" : "?";
+  return `${FAPI}${pathname}${sep}${CLERK_NATIVE_QUERY}`;
 }
 
 function clientCookieFrom(res) {
@@ -105,15 +126,17 @@ function clientCookieFrom(res) {
 }
 
 function bearerFrom(res) {
-  const raw = res.headers.get("authorization") || "";
-  const match = /^Bearer\s+(.+)$/i.exec(raw);
-  return match ? match[1] : null;
+  // Clerk's native flow returns the rotated client token in the Authorization
+  // response header as a bare JWT (no "Bearer " prefix); accept both forms.
+  const raw = (res.headers.get("authorization") || "").trim();
+  if (!raw) return null;
+  return raw.replace(/^Bearer\s+/i, "") || null;
 }
 
 async function clerkFormPost(pathname, form, { clientJwt = null } = {}) {
   const headers = clerkHeaders({ "Content-Type": "application/x-www-form-urlencoded" });
-  if (clientJwt) headers.Cookie = `__client=${clientJwt}`;
-  const res = await fetch(`${FAPI}${pathname}`, {
+  if (clientJwt) headers.Authorization = `Bearer ${clientJwt}`;
+  const res = await fetch(clerkNativeUrl(pathname), {
     method: "POST",
     headers,
     body: new URLSearchParams(form).toString(),
@@ -126,20 +149,23 @@ async function clerkFormPost(pathname, form, { clientJwt = null } = {}) {
   } catch {
     /* non-JSON error page */
   }
+  const rotatedJwt = bearerFrom(res);
   return {
     status: res.status,
     ok: res.ok,
     json,
     text,
-    clientJwt: clientCookieFrom(res),
-    rotatedJwt: bearerFrom(res),
+    clientJwt: rotatedJwt || clientCookieFrom(res),
+    rotatedJwt,
   };
 }
 
 async function clerkGet(pathname, { clientJwt }) {
-  const res = await fetch(`${FAPI}${pathname}`, {
+  const headers = clerkHeaders({ Accept: "application/json" });
+  if (clientJwt) headers.Authorization = `Bearer ${clientJwt}`;
+  const res = await fetch(clerkNativeUrl(pathname), {
     method: "GET",
-    headers: clerkHeaders({ Cookie: `__client=${clientJwt}`, Accept: "application/json" }),
+    headers,
     signal: AbortSignal.timeout(20000),
   });
   const text = await res.text();
@@ -149,13 +175,14 @@ async function clerkGet(pathname, { clientJwt }) {
   } catch {
     /* non-JSON error page */
   }
+  const rotatedJwt = bearerFrom(res);
   return {
     status: res.status,
     ok: res.ok,
     json,
     text,
-    clientJwt: clientCookieFrom(res),
-    rotatedJwt: bearerFrom(res),
+    clientJwt: rotatedJwt || clientCookieFrom(res),
+    rotatedJwt,
   };
 }
 
@@ -165,12 +192,23 @@ function clerkErrorDetail(res) {
 }
 
 async function mintSessionJwt({ clientJwt, clientJwts = [], sessionId }) {
+  // Mint with the __client cookie + Origin https://capy.ai (no _is_native):
+  // that yields a session JWT with azp=https://capy.ai, which api.capy.ai
+  // accepts. (Native Bearer mint yields an azp-less JWT that api.capy.ai
+  // rejects with 401.)
   const candidates = [...new Set([clientJwt, ...clientJwts].filter(Boolean))];
   let lastError = null;
   for (const candidate of candidates) {
     const res = await fetch(`${FAPI}/v1/client/sessions/${encodeURIComponent(sessionId)}/tokens`, {
       method: "POST",
-      headers: clerkHeaders({ Cookie: `__client=${candidate}`, "Content-Type": "application/json" }),
+      headers: {
+        Cookie: `__client=${candidate}`,
+        "Content-Type": "application/json",
+        Origin: ORIGIN,
+        "__clerk_api_version": CLERK_API_VERSION,
+        "_clerk_js_version": CLERK_JS_VERSION,
+        "User-Agent": CHROME_UA,
+      },
       body: "{}",
       signal: AbortSignal.timeout(20000),
     });
@@ -182,7 +220,7 @@ async function mintSessionJwt({ clientJwt, clientJwts = [], sessionId }) {
       /* non-JSON */
     }
     if (res.ok && json?.jwt) {
-      return { jwt: json.jwt, clientJwt: candidate };
+      return { jwt: json.jwt, clientJwt: bearerFrom(res) || candidate };
     }
     lastError = new Error(`Clerk token mint ${res.status}: ${text.slice(0, 200)}`);
     if (res.status !== 401 && res.status !== 403) break;
@@ -256,7 +294,7 @@ export async function startCapyBrowserLogin({ origin, reconnectConnectionId = nu
     throw new Error(`Clerk sign_ins ${res.status}: ${clerkErrorDetail(res)}`);
   }
   if (!res.clientJwt) {
-    throw new Error("Clerk sign_ins tidak mengembalikan cookie __client");
+    throw new Error("Clerk sign_ins tidak mengembalikan client token");
   }
   const pending = {
     signInId: response.id,
@@ -387,7 +425,15 @@ async function finalizeCapyConnection({ clientJwt, candidateJwts = [], sessionId
   if (org?.id) {
     const devicesRes = await capyApiGet(`/app/orgs/${encodeURIComponent(org.id)}/devices`, jwt);
     const devices = Array.isArray(devicesRes.json) ? devicesRes.json : [];
-    device = devices.find((d) => d?.connected === true) || devices[0] || null;
+    // Prefer xrouter's own headless device so the connection does not depend
+    // on the Capy desktop app being installed or running.
+    const localDeviceId = readDeviceCredentials()?.deviceId || null;
+    device =
+      devices.find((d) => d?.id === localDeviceId && d?.connected === true) ||
+      devices.find((d) => d?.id === localDeviceId) ||
+      devices.find((d) => d?.connected === true) ||
+      devices[0] ||
+      null;
     if (device?.id) {
       const wtRes = await capyApiGet(
         `/app/orgs/${encodeURIComponent(org.id)}/devices/${encodeURIComponent(device.id)}/worktrees`,
