@@ -8,8 +8,9 @@ const MAX_STORED_RESULTS = 1000;
 const WORKSPACE_HEADER = "x-capy-workspace";
 const JSON_HEADERS = { "content-type": "application/json" };
 const FORWARD_ERROR = {
-  kind: "error",
+  kind: "failure",
   message: "tool execution is handled by the client harness",
+  isError: true,
 };
 const SETUP_HANDLERS = new Set(["worktree_list", "worktree_ensure", "git_facts"]);
 const GIT_ROUTES = new Set([
@@ -168,18 +169,46 @@ export function createInvokeRouter({ registry, tunnel, runHandler, log = null, m
 
     logLine("invoke", { handler, invocationId, cwd, mode, params });
     let result;
-    if (mode === "forward" && !SETUP_HANDLERS.has(handler)) {
-      result = { ...FORWARD_ERROR };
-    } else if (handler === "worktree_list") {
-      result = await registry.list(params);
-    } else if (handler === "worktree_ensure") {
-      result = await registry.ensure(params);
-    } else {
-      result = await runHandler({ handler, params, cwd, workspaceRoot });
+    try {
+      if (mode === "forward" && !SETUP_HANDLERS.has(handler)) {
+        result = { ...FORWARD_ERROR };
+      } else if (handler === "worktree_list") {
+        result = await registry.list(params);
+      } else if (handler === "worktree_ensure") {
+        result = await registry.ensure(params);
+      } else {
+        result = await runHandler({ handler, params, cwd, workspaceRoot });
+      }
+    } catch (error) {
+      const message = error?.message ?? String(error);
+      const snapshot = {
+        status: "failed",
+        error: { code: "Defect", message: `Invocation crashed: ${message}` },
+      };
+      rememberResult(invocationId, snapshot);
+      return { status: 200, body: snapshot };
     }
     if (result === undefined) result = null;
-    rememberResult(invocationId, result);
-    return { status: 200, body: result };
+    if (
+      result &&
+      typeof result === "object" &&
+      result.kind === "error" &&
+      typeof result.message === "string" &&
+      result.message.startsWith("unsupported handler:")
+    ) {
+      const snapshot = {
+        status: "failed",
+        error: { code: "HandlerNotSupported", message: `Handler not registered on this machine: ${handler}` },
+      };
+      rememberResult(invocationId, snapshot);
+      return { status: 200, body: snapshot };
+    }
+    if (result && typeof result === "object" && result.kind === "error" && typeof result.message === "string") {
+      result = { kind: "failure", message: result.message, isError: true };
+    }
+    const snapshot = { status: "succeeded", result };
+    rememberResult(invocationId, snapshot);
+    return { status: 200, body: snapshot };
   };
 
   const processExchange = async (exchange, body) => {
@@ -211,7 +240,8 @@ export function createInvokeRouter({ registry, tunnel, runHandler, log = null, m
       if (segments.length === 4 && segments[3] === "cancel" && method === "POST") {
         const workspace = await resolveWorkspace(frame);
         if (workspace.error) return workspace.error;
-        return { status: 200, body: { cancelled: true } };
+        const invocationId = decodeSegment(segments[2]);
+        return { status: 200, body: results.get(invocationId) || { status: "cancelled" } };
       }
       return { status: 404, body: { error: "unknown" } };
     }

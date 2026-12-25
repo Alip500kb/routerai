@@ -214,6 +214,7 @@ async function dirtyPathsOf(dir) {
 export function createGitTracker({ root, log = null }) {
   const baseRoot = path.resolve(root);
   let seq = 0;
+  let epoch = 0;
 
   const logLine = (message, error) => {
     if (typeof log !== "function") return;
@@ -266,7 +267,7 @@ export function createGitTracker({ root, log = null }) {
           tree: tree || undefined,
         });
       }
-      return { status: 200, body: { seq, repos } };
+      return { status: 200, body: { epoch, seq, repos } };
     });
 
   const events = async (after = 0, wait = 0) => {
@@ -274,12 +275,13 @@ export function createGitTracker({ root, log = null }) {
     const timeout = Number.isFinite(Number(wait)) ? Math.max(0, Number(wait)) : 0;
     void cursor;
     void timeout;
-    return { status: 200, body: { events: [] } };
+    return { status: 200, body: { epoch, events: [] } };
   };
 
   const capture = async () => {
     seq += 1;
-    return { status: 200, body: { seq } };
+    epoch += 1;
+    return state();
   };
 
   const diff = (repo, from, to) =>

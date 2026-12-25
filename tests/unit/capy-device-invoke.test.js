@@ -168,7 +168,10 @@ describe("createInvokeRouter — POST /v1/invocations", () => {
 
     expect(result.status).toBe(200);
     expect(result.headers).toEqual({ "content-type": "application/json" });
-    expect(result.body).toEqual({ kind: "bash", stdout: "hello\n", stderr: "", exitCode: 0 });
+    expect(result.body).toEqual({
+      status: "succeeded",
+      result: { kind: "bash", stdout: "hello\n", stderr: "", exitCode: 0 },
+    });
     expect(result.closed).toBe(true);
     expect(tunnel.events).toEqual(["respond", "sendData", "closeStream"]);
     expect(handlerCalls).toHaveLength(1);
@@ -246,7 +249,7 @@ describe("createInvokeRouter — POST /v1/invocations", () => {
     expect(result.body).toEqual({ error: "invalid-json" });
   });
 
-  it("returns 500 when the handler throws", async () => {
+  it("returns a failed snapshot when the handler throws", async () => {
     const root = makeTempDir();
     const tunnel = createFakeTunnel();
     const router = createInvokeRouter({
@@ -264,8 +267,11 @@ describe("createInvokeRouter — POST /v1/invocations", () => {
       body: { handler: "bash", params: {} },
     });
 
-    expect(result.status).toBe(500);
-    expect(result.body).toEqual({ error: "handler exploded" });
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({
+      status: "failed",
+      error: { code: "Defect", message: "Invocation crashed: handler exploded" },
+    });
     expect(result.closed).toBe(true);
   });
 });
@@ -304,8 +310,12 @@ describe("createInvokeRouter — forward mode", () => {
     });
     expect(bash.status).toBe(200);
     expect(bash.body).toEqual({
-      kind: "error",
-      message: "tool execution is handled by the client harness",
+      status: "succeeded",
+      result: {
+        kind: "failure",
+        message: "tool execution is handled by the client harness",
+        isError: true,
+      },
     });
     expect(runCalls).toHaveLength(0);
 
@@ -317,7 +327,10 @@ describe("createInvokeRouter — forward mode", () => {
       body: { invocationId: "f-2", handler: "worktree_list", params: { activeRoots: [root] } },
     });
     expect(list.status).toBe(200);
-    expect(list.body).toEqual({ worktrees: [{ root, name: "wt" }] });
+    expect(list.body).toEqual({
+      status: "succeeded",
+      result: { worktrees: [{ root, name: "wt" }] },
+    });
     expect(listCalls).toEqual([{ activeRoots: [root] }]);
     expect(runCalls).toHaveLength(0);
 
@@ -329,7 +342,7 @@ describe("createInvokeRouter — forward mode", () => {
       body: { invocationId: "f-3", handler: "worktree_ensure", params: { root } },
     });
     expect(ensure.status).toBe(200);
-    expect(ensure.body).toEqual({ root, ensured: true });
+    expect(ensure.body).toEqual({ status: "succeeded", result: { root, ensured: true } });
     expect(ensureCalls).toEqual([{ root }]);
 
     const facts = await sendRequest(router, tunnel, {
@@ -340,7 +353,7 @@ describe("createInvokeRouter — forward mode", () => {
       body: { invocationId: "f-4", handler: "git_facts", params: {} },
     });
     expect(facts.status).toBe(200);
-    expect(facts.body).toEqual({ kind: "git_facts", ok: true });
+    expect(facts.body).toEqual({ status: "succeeded", result: { kind: "git_facts", ok: true } });
     expect(runCalls).toHaveLength(1);
     expect(runCalls[0].handler).toBe("git_facts");
   });
@@ -372,7 +385,10 @@ describe("createInvokeRouter — invocation results and cancel", () => {
       headers,
     });
     expect(got.status).toBe(200);
-    expect(got.body).toEqual({ kind: "read", content: "abc" });
+    expect(got.body).toEqual({
+      status: "succeeded",
+      result: { kind: "read", content: "abc" },
+    });
 
     const missing = await sendRequest(router, tunnel, {
       streamId: 3,
@@ -389,7 +405,10 @@ describe("createInvokeRouter — invocation results and cancel", () => {
       headers,
     });
     expect(cancel.status).toBe(200);
-    expect(cancel.body).toEqual({ cancelled: true });
+    expect(cancel.body).toEqual({
+      status: "succeeded",
+      result: { kind: "read", content: "abc" },
+    });
   });
 });
 
@@ -433,11 +452,13 @@ describe("createInvokeRouter — git routes", () => {
 
     const capture = await get(1, "/v1/git/capture");
     expect(capture.status).toBe(200);
-    expect(capture.body).toEqual({ seq: 1 });
+    expect(capture.body.epoch).toBe(1);
+    expect(capture.body.seq).toBe(1);
+    expect(Array.isArray(capture.body.repos)).toBe(true);
 
     const events = await get(2, "/v1/git/events?after=0&wait=0");
     expect(events.status).toBe(200);
-    expect(events.body).toEqual({ events: [] });
+    expect(events.body).toEqual({ epoch: 1, events: [] });
 
     const log = await get(3, "/v1/git/log?repo=.&limit=5");
     expect(log.status).toBe(200);
@@ -555,10 +576,10 @@ describe("createGitTracker", () => {
     const tracker = createGitTracker({ root });
 
     const state = await tracker.state();
-    expect(state).toEqual({ status: 200, body: { seq: 0, repos: [] } });
+    expect(state).toEqual({ status: 200, body: { epoch: 0, seq: 0, repos: [] } });
 
-    expect((await tracker.events(0, 0)).status).toBe(200);
-    expect((await tracker.capture()).body).toEqual({ seq: 1 });
+    expect((await tracker.events(0, 0)).body).toEqual({ epoch: 0, events: [] });
+    expect((await tracker.capture()).body).toEqual({ epoch: 1, seq: 1, repos: [] });
     expect((await tracker.diff(".", "HEAD~1", "HEAD")).status).toBe(404);
     expect((await tracker.patch(".", "HEAD~1", "HEAD", "a.txt")).status).toBe(404);
     expect((await tracker.blob(".", "HEAD")).status).toBe(404);

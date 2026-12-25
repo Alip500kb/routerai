@@ -484,23 +484,33 @@ function runGit(args, cwd) {
   }
 }
 
-async function handleGitFacts(ctx) {
+async function handleGitFacts(ctx, params = {}) {
   const root = path.resolve(ctx.workspaceRoot || ctx.cwd || process.cwd());
   const inside = runGit(["-C", root, "rev-parse", "--is-inside-work-tree"], root);
   if (inside !== "true") {
-    return { kind: "git_facts", isRepo: false, branch: null, head: null };
+    return { kind: "failure", message: "Not a git repository", isError: true };
   }
-  const head = runGit(["-C", root, "rev-parse", "HEAD"], root) || null;
   let branch = runGit(["-C", root, "symbolic-ref", "--short", "-q", "HEAD"], root);
-  if (!branch) {
-    const abbrev = runGit(["-C", root, "rev-parse", "--abbrev-ref", "HEAD"], root);
-    branch = abbrev && abbrev !== "HEAD" ? abbrev : null;
+  if (!branch) branch = runGit(["-C", root, "rev-parse", "--abbrev-ref", "HEAD"], root) || "HEAD";
+  const base = typeof params.base === "string" && params.base ? params.base : undefined;
+  const dirty = Boolean(runGit(["-C", root, "status", "--porcelain"], root));
+  let ahead = 0;
+  if (base) {
+    const count = runGit(["-C", root, "rev-list", "--count", `origin/${base}..HEAD`], root);
+    ahead = count ? Number(count) || 0 : 0;
   }
+  const localBranches = (runGit(["-C", root, "branch", "--format=%(refname:short)"], root) || "")
+    .split("\n")
+    .map((name) => name.trim())
+    .filter(Boolean);
   return {
     kind: "git_facts",
-    isRepo: true,
-    branch: branch || null,
-    head,
+    branch,
+    ...(base ? { base } : {}),
+    dirty,
+    ahead,
+    localBranches,
+    isError: false,
   };
 }
 
@@ -523,7 +533,7 @@ export async function runFileHandler({ handler, params = {}, cwd, workspaceRoot,
     case "workspace_index":
       return handleWorkspaceIndex(ctx);
     case "git_facts":
-      return handleGitFacts(ctx);
+      return handleGitFacts(ctx, p);
     default:
       return null;
   }

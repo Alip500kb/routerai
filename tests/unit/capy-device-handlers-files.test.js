@@ -378,18 +378,25 @@ describe("capyDevice file handlers", () => {
   });
 
   describe("git_facts", () => {
-    it("reports isRepo false for a non-git directory", async () => {
+    it("reports a failure result for a non-git directory", async () => {
       const result = await run("git_facts", {});
 
-      expect(result).toEqual({ kind: "git_facts", isRepo: false, branch: null, head: null });
+      expect(result).toEqual({ kind: "failure", message: "Not a git repository", isError: true });
     });
 
-    it("reports branch and head for a git repository", async () => {
+    it("reports branch, dirty state and local branches for a git repository", async () => {
       execFileSync("git", ["init", "-b", "main"], { cwd: workspaceRoot, stdio: "ignore" });
 
       const result = await run("git_facts", {});
 
-      expect(result).toEqual({ kind: "git_facts", isRepo: true, branch: "main", head: null });
+      expect(result).toEqual({
+        kind: "git_facts",
+        branch: "main",
+        dirty: false,
+        ahead: 0,
+        localBranches: [],
+        isError: false,
+      });
     });
   });
 
