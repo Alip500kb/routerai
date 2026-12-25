@@ -25,6 +25,11 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
   proxyAwareFetch: (...args) => fetchMock(...args),
 }));
 
+// Keep the executor away from a real ~/.xrouter/capy-device.json: the tests
+// pin the device stored on the connection row.
+const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "xrouter-capy-exec-"));
+process.env.DATA_DIR = tmpDataDir;
+
 const mod = await import("../../open-sse/executors/capy.js");
 const {
   CapyExecutor,
@@ -772,6 +777,88 @@ describe("capy native-forward tool translation", () => {
     expect(body.choices[0].message.content).toBe("Done, nothing to run.");
     expect(body.choices[0].message.tool_calls).toBeUndefined();
     expect(body.choices[0].message.reasoning_content).toContain("memory_save");
+  });
+
+  it("translates an execute tool_use into the harness tool calls it wraps", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonRes({ object: "token", jwt: "jwt-native-execute" }))
+      .mockResolvedValueOnce(jsonRes({ id: "jam_01NATIVEEXECUTE", primaryMachine: { kind: "device" } }))
+      .mockResolvedValueOnce(
+        streamWithEvents([
+          toolUseEvent(
+            "execute",
+            {
+              code: 'const r = await tools.capy.bash({ command: "fastfetch", timeout: 30 });\nreturn { out: (r.output ?? "").slice(0, 6000) };',
+            },
+            "e1",
+            "call_capy_execute"
+          ),
+        ])
+      );
+
+    const ex = new CapyExecutor();
+    const res = await ex.execute({
+      model: "particle/particle-1",
+      body: { messages: [{ role: "user", content: "Run fastfetch" }], tools: CLAUDE_TOOLS },
+      stream: false,
+      credentials: creds("native_execute"),
+      log,
+    });
+    expect(res.response.status).toBe(200);
+    const body = await res.response.json();
+    expect(body.choices[0].finish_reason).toBe("tool_calls");
+    expect(body.choices[0].message.tool_calls).toHaveLength(1);
+    const call = body.choices[0].message.tool_calls[0];
+    expect(call.id).toBe("call_capy_execute");
+    expect(call.function.name).toBe("Bash");
+    expect(JSON.parse(call.function.arguments)).toEqual({ command: "fastfetch", timeout: 30000 });
+  });
+
+  it("prefers xrouter's own headless device over the device stored on the connection", async () => {
+    const deviceFile = path.join(tmpDataDir, "capy-device.json");
+    fs.writeFileSync(deviceFile, JSON.stringify({ deviceId: "device_own", deviceToken: "tok", orgId: "org_own" }));
+    try {
+      fetchMock
+        .mockResolvedValueOnce(jsonRes({ object: "token", jwt: "jwt-own-device" }))
+        // discovery: me, orgs, devices, worktrees
+        .mockResolvedValueOnce(jsonRes({ preferences: { preferredOrgId: "org_own" } }))
+        .mockResolvedValueOnce(jsonRes([{ id: "org_own", name: "Org" }]))
+        .mockResolvedValueOnce(
+          jsonRes([
+            { id: "device_desktop", connected: true },
+            { id: "device_own", connected: true },
+          ])
+        )
+        .mockResolvedValueOnce(jsonRes({ entries: [{ root: "/home/alip/.capy/worktrees/jam_own", state: "active" }] }))
+        .mockResolvedValueOnce(jsonRes({ id: "jam_01OWNDEVICE", primaryMachine: { kind: "device" } }))
+        .mockResolvedValueOnce(streamWithEvents([answerEvent("own device ok", [], "e1")]));
+
+      const ex = new CapyExecutor();
+      const res = await ex.execute({
+        model: "particle/particle-1",
+        body: { messages: [{ role: "user", content: "Hi" }] },
+        stream: false,
+        credentials: {
+          accessToken: "client-jwt-own-device",
+          providerSpecificData: {
+            sessionId: "sess_own_device",
+            orgId: "org_own",
+            deviceId: "device_desktop",
+            worktreeRoot: "/home/alip/.capy/worktrees/jam_desktop",
+          },
+        },
+        log,
+      });
+      expect(res.response.status).toBe(200);
+      const body = await res.response.json();
+      expect(body.choices[0].message.content).toBe("own device ok");
+      const createCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/app/orgs/org_own/jams"));
+      const payload = JSON.parse(createCall[1].body);
+      expect(payload.device.deviceId).toBe("device_own");
+      expect(payload.device.workspace.root).toBe("/home/alip/.capy/worktrees/jam_own");
+    } finally {
+      fs.rmSync(deviceFile, { force: true });
+    }
   });
 
   it("returns the final message_user answer in native mode when the agent does not call a tool", async () => {

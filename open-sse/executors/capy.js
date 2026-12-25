@@ -78,6 +78,7 @@ import { CAPY_CATALOG_BY_ID } from "../providers/capyCatalog.js";
 import { prepareToolMessages } from "../translator/webTools.js";
 import { parseToolCallReply, resolveToolChoice, generateToolCallId } from "./deepseekWebToolBridge.js";
 import { translateCapyToolUse, detectHarness } from "../services/capyToolTranslate.js";
+import { readDeviceCredentials } from "../services/capyDevice/enroll.js";
 
 
 const API = "https://api.capy.ai";
@@ -345,7 +346,11 @@ export async function discoverCapyTarget({ session, signal, proxyOptions, log, f
   if (org?.id) {
     const devices = await capyFetch(`/app/orgs/${encodeURIComponent(org.id)}/devices`, { signal, proxyOptions, log, session });
     const list = Array.isArray(devices.json) ? devices.json : [];
+    // xrouter's own headless device always wins over the connection's stored
+    // deviceId: the Capy desktop app must never execute the jam's tool calls.
+    const ownDeviceId = readDeviceCredentials()?.deviceId || null;
     device =
+      list.find((d) => d?.id === ownDeviceId) ||
       list.find((d) => d?.id === preferredDeviceId && d?.connected === true) ||
       list.find((d) => d?.connected === true) ||
       list.find((d) => d?.id === preferredDeviceId) ||
@@ -802,6 +807,37 @@ export function applyCapyEvent(item, state, { requestedTools = null, nativeTools
             state.reasoning += note;
             deltas.push({ reasoning_content: note });
             deltas.push({ tool_call: call });
+            continue;
+          }
+          if (Array.isArray(translated?.toolCalls) && translated.toolCalls.length > 0) {
+            const calls = [];
+            for (const tc of translated.toolCalls) {
+              const fn = tc?.function || {};
+              let parsedArgs = {};
+              if (typeof fn.arguments === "string") {
+                try {
+                  parsedArgs = JSON.parse(fn.arguments);
+                } catch {
+                  parsedArgs = {};
+                }
+              } else if (fn.arguments && typeof fn.arguments === "object") {
+                parsedArgs = fn.arguments;
+              }
+              calls.push({
+                id: tc?.id || generateToolCallId(),
+                name: fn.name,
+                arguments: parsedArgs,
+              });
+            }
+            state.toolCalls = Array.isArray(state.toolCalls) ? state.toolCalls : [];
+            state.finalSeen = true;
+            const note = `\n→ ${toolName}${summary ? `(${summary})` : ""} → ${calls.map((call) => call.name).join(", ")}\n`;
+            state.reasoning += note;
+            deltas.push({ reasoning_content: note });
+            for (const call of calls) {
+              state.toolCalls.push(call);
+              deltas.push({ tool_call: call });
+            }
             continue;
           }
           if (translated?.errorResult) {
@@ -1308,6 +1344,14 @@ export class CapyExecutor extends BaseExecutor {
     let orgId = pdata.orgId || null;
     let deviceId = pdata.deviceId || null;
     let worktreeRoot = pdata.worktreeRoot || null;
+    // xrouter's own headless device (the decoy) always wins over the device
+    // stored on the connection: jams must run there, never on the Capy
+    // desktop app, which would execute the agent's tool calls itself.
+    const ownDeviceId = readDeviceCredentials()?.deviceId || null;
+    if (ownDeviceId && ownDeviceId !== deviceId) {
+      deviceId = ownDeviceId;
+      worktreeRoot = null;
+    }
     if (!orgId || !deviceId || !worktreeRoot) {
       try {
         const found = await discoverCapyTarget({ session, signal, proxyOptions, log, preferredDeviceId: deviceId });

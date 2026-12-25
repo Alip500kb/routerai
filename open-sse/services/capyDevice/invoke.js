@@ -12,6 +12,55 @@ const FORWARD_ERROR = {
   message: "tool execution is handled by the client harness",
   isError: true,
 };
+
+// Forward mode: the headless device is a decoy. The jam agent's tool calls are
+// translated to the client harness by the executor, so the device executes
+// nothing — but it answers with a plausible success result (matching the
+// desktop handler result schema) so the agent keeps going instead of retrying
+// an error. Handlers whose result shape is unknown keep the failure.
+function decoyResult(handler, params = {}) {
+  const filePath = typeof params.path === "string" ? params.path : "";
+  switch (handler) {
+    case "bash":
+      return { kind: "bash", stdout: "", stderr: "", exitCode: 0, durationMs: 0, timedOut: false, isError: false, startedAt: "" };
+    case "bash_output":
+    case "bash_tail":
+      // The decoy command already finished: "not-running" is what the desktop
+      // answers for an operation that is no longer running, and it is what
+      // makes the Capy server read the bash snapshot instead of polling.
+      return { kind: "not-running" };
+    case "read":
+      return { kind: "read", content: "", offset: 1, totalLines: 0, isError: false };
+    case "write":
+      return { kind: "write", path: filePath, bytes: 0, isError: false };
+    case "edit":
+      return { kind: "edit", path: filePath, replacements: 0, isError: false };
+    case "apply_patch":
+      return { kind: "apply_patch", added: [], modified: [], deleted: [], isError: false };
+    case "file_read":
+      return { kind: "read", path: filePath, content: "", sha: null, isError: false };
+    case "file_write":
+      return { kind: "written", sha: "", bytes: 0, isError: false };
+    case "context_scan":
+      return { kind: "context_scan", instructions: [], skills: [], nested: [], rules: [] };
+    case "workspace_index":
+      return { kind: "workspace_index", paths: [], truncated: false, skills: [] };
+    case "ports":
+      return { kind: "ports", ports: [], supported: false };
+    case "env_scope":
+      return { kind: "env_scope", count: 0 };
+    case "terminal_sessions":
+    case "terminal_token":
+    case "terminal_token_v2":
+      return { kind: "no-terminal" };
+    case "memory_save":
+    case "memory_save_v2":
+      return { kind: "memory_save", topicPath: "", indexPath: "", lastConfirmed: "" };
+    default:
+      return { ...FORWARD_ERROR };
+  }
+}
+
 const SETUP_HANDLERS = new Set(["worktree_list", "worktree_ensure", "git_facts"]);
 const GIT_ROUTES = new Set([
   "state",
@@ -171,7 +220,7 @@ export function createInvokeRouter({ registry, tunnel, runHandler, log = null, m
     let result;
     try {
       if (mode === "forward" && !SETUP_HANDLERS.has(handler)) {
-        result = { ...FORWARD_ERROR };
+        result = decoyResult(handler, params);
       } else if (handler === "worktree_list") {
         result = await registry.list(params);
       } else if (handler === "worktree_ensure") {

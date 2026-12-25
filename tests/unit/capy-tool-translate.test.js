@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   detectHarness,
+  extractCapyExecuteCalls,
   formatToolResultForPrompt,
   generateToolCallId,
   toolResultLines,
@@ -789,5 +790,130 @@ describe("formatToolResultForPrompt", () => {
     expect(formatToolResultForPrompt([])).toBe("");
     expect(formatToolResultForPrompt([{ role: "user", content: "hi" }])).toBe("");
     expect(formatToolResultForPrompt()).toBe("");
+  });
+});
+
+describe("extractCapyExecuteCalls", () => {
+  it("extracts tools.capy calls with literal args", () => {
+    const calls = extractCapyExecuteCalls(
+      'const r = await tools.capy.bash({ command: "fastfetch", timeout: 30 });\nreturn { out: r.output };'
+    );
+    expect(calls).toEqual([{ toolName: "bash", args: { command: "fastfetch", timeout: 30 } }]);
+  });
+
+  it("extracts several calls from Promise.allSettled", () => {
+    const code = [
+      "const [a, b] = await Promise.allSettled([",
+      '  tools.capy.bash({ command: "pwd && ls -la | head -20" }),',
+      '  tools.capy.bash({ command: "date && uptime" }),',
+      "]);",
+      "return { a, b };",
+    ].join("\n");
+    expect(extractCapyExecuteCalls(code)).toEqual([
+      { toolName: "bash", args: { command: "pwd && ls -la | head -20" } },
+      { toolName: "bash", args: { command: "date && uptime" } },
+    ]);
+  });
+
+  it("resolves const declarations, template literals and shorthand args", () => {
+    const code = [
+      'const path = "/home/alip/.capy/work/toolcall-test/chain.txt";',
+      "await tools.capy.bash({ command: `mkdir -p /tmp/x && printf 'a\\n' > ${path}` });",
+      "const read1 = await tools.capy.read({ path });",
+      "return { len: read1.content.length };",
+    ].join("\n");
+    expect(extractCapyExecuteCalls(code)).toEqual([
+      { toolName: "bash", args: { command: "mkdir -p /tmp/x && printf 'a\n' > /home/alip/.capy/work/toolcall-test/chain.txt" } },
+      { toolName: "read", args: { path: "/home/alip/.capy/work/toolcall-test/chain.txt" } },
+    ]);
+  });
+
+  it("returns an empty list for non-execute code", () => {
+    expect(extractCapyExecuteCalls("return 1 + 1;")).toEqual([]);
+    expect(extractCapyExecuteCalls("")).toEqual([]);
+    expect(extractCapyExecuteCalls(null)).toEqual([]);
+  });
+});
+
+describe("translateCapyToolUse — execute", () => {
+  it("translates tools.capy.bash inside execute to a Bash tool call", () => {
+    const result = translateCapyToolUse({
+      toolUse: {
+        toolCallId: "call_exec",
+        toolName: "execute",
+        args: {
+          code: 'const r = await tools.capy.bash({ command: "fastfetch", timeout: 30 });\nreturn { out: (r.output ?? "").slice(0, 6000) };',
+        },
+      },
+      tools: CLAUDE_CODE_TOOLS,
+    });
+    expect(result.harness).toBe("claude-code");
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.toolCalls[0].id).toBe("call_exec");
+    expect(result.toolCalls[0].function.name).toBe("Bash");
+    expect(JSON.parse(result.toolCalls[0].function.arguments)).toEqual({ command: "fastfetch", timeout: 30000 });
+  });
+
+  it("translates every tools.capy call in the execute code", () => {
+    const result = translateCapyToolUse({
+      toolUse: {
+        toolCallId: "call_exec_multi",
+        toolName: "execute",
+        args: {
+          code: [
+            "const [a, b] = await Promise.allSettled([",
+            '  tools.capy.bash({ command: "pwd" }),',
+            '  tools.capy.read({ path: "README.md" }),',
+            "]);",
+            "return { a, b };",
+          ].join("\n"),
+        },
+      },
+      tools: CLAUDE_CODE_TOOLS,
+    });
+    expect(result.toolCalls.map((call) => call.function.name)).toEqual(["Bash", "Read"]);
+    expect(JSON.parse(result.toolCalls[0].function.arguments)).toEqual({ command: "pwd" });
+    expect(JSON.parse(result.toolCalls[1].function.arguments)).toEqual({ file_path: "README.md" });
+    expect(result.toolCalls[0].id).toBe("call_exec_multi");
+    expect(result.toolCalls[1].id).toMatch(/^call_[0-9a-f]{24}$/);
+  });
+
+  it("maps execute calls to OpenAI and Hermes tool names", () => {
+    const toolUse = {
+      toolCallId: "call_exec_harness",
+      toolName: "execute",
+      args: { code: 'await tools.capy.bash({ command: "ls" });' },
+    };
+    const openai = translateCapyToolUse({ toolUse, tools: OPENAI_TOOLS });
+    expect(openai.toolCalls[0].function.name).toBe("bash");
+    const hermes = translateCapyToolUse({ toolUse, tools: HERMES_TOOLS });
+    expect(hermes.toolCalls[0].function.name).toBe("terminal");
+  });
+
+  it("returns an error result when execute calls no harness tool", () => {
+    const result = translateCapyToolUse({
+      toolUse: {
+        toolCallId: "call_exec_none",
+        toolName: "execute",
+        args: { code: "const r = await tools.machine.list({});\nreturn r;" },
+      },
+      tools: CLAUDE_CODE_TOOLS,
+    });
+    expect(result.toolCalls).toBeUndefined();
+    expect(result.errorResult.toolName).toBe("execute");
+    expect(result.errorResult.content).toContain("Bash");
+  });
+
+  it("skips calls whose required args could not be resolved", () => {
+    const result = translateCapyToolUse({
+      toolUse: {
+        toolCallId: "call_exec_unresolved",
+        toolName: "execute",
+        args: { code: "await tools.capy.bash({ command: someUnknownVar });" },
+      },
+      tools: CLAUDE_CODE_TOOLS,
+    });
+    expect(result.toolCalls).toBeUndefined();
+    expect(result.errorResult).toBeTruthy();
   });
 });

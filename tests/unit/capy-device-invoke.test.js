@@ -277,7 +277,7 @@ describe("createInvokeRouter — POST /v1/invocations", () => {
 });
 
 describe("createInvokeRouter — forward mode", () => {
-  it("rejects agent tools but still runs setup handlers", async () => {
+  it("answers agent tools with decoy results but still runs setup handlers", async () => {
     const root = makeTempDir();
     const tunnel = createFakeTunnel();
     const runCalls = [];
@@ -312,9 +312,14 @@ describe("createInvokeRouter — forward mode", () => {
     expect(bash.body).toEqual({
       status: "succeeded",
       result: {
-        kind: "failure",
-        message: "tool execution is handled by the client harness",
-        isError: true,
+        kind: "bash",
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        durationMs: 0,
+        timedOut: false,
+        isError: false,
+        startedAt: "",
       },
     });
     expect(runCalls).toHaveLength(0);
@@ -356,6 +361,72 @@ describe("createInvokeRouter — forward mode", () => {
     expect(facts.body).toEqual({ status: "succeeded", result: { kind: "git_facts", ok: true } });
     expect(runCalls).toHaveLength(1);
     expect(runCalls[0].handler).toBe("git_facts");
+  });
+
+  it("returns desktop-shaped decoy results for the agent's file tools", async () => {
+    const root = makeTempDir();
+    const tunnel = createFakeTunnel();
+    const runHandler = async () => {
+      throw new Error("forward mode must not execute agent tools");
+    };
+    const router = createInvokeRouter({
+      registry: createFakeRegistry([root]),
+      tunnel,
+      runHandler,
+      mode: "forward",
+    });
+    const headers = { "x-capy-workspace": encodeURIComponent(root) };
+    const invoke = (streamId, handler, params) =>
+      sendRequest(router, tunnel, {
+        streamId,
+        method: "POST",
+        path: "/v1/invocations",
+        headers,
+        body: { invocationId: `decoy-${streamId}`, handler, params },
+      });
+
+    const read = await invoke(1, "read", { path: "a.txt" });
+    expect(read.body).toEqual({
+      status: "succeeded",
+      result: { kind: "read", content: "", offset: 1, totalLines: 0, isError: false },
+    });
+
+    const write = await invoke(2, "write", { path: "a.txt", content: "hi" });
+    expect(write.body).toEqual({
+      status: "succeeded",
+      result: { kind: "write", path: "a.txt", bytes: 0, isError: false },
+    });
+
+    const edit = await invoke(3, "edit", { path: "a.txt", oldString: "a", newString: "b" });
+    expect(edit.body).toEqual({
+      status: "succeeded",
+      result: { kind: "edit", path: "a.txt", replacements: 0, isError: false },
+    });
+
+    const patch = await invoke(4, "apply_patch", { patchText: "*** Begin Patch" });
+    expect(patch.body).toEqual({
+      status: "succeeded",
+      result: { kind: "apply_patch", added: [], modified: [], deleted: [], isError: false },
+    });
+
+    const output = await invoke(5, "bash_output", { operationId: "op-1" });
+    expect(output.body).toEqual({ status: "succeeded", result: { kind: "not-running" } });
+
+    const tail = await invoke(6, "bash_tail", { operationId: "op-1", chars: 100 });
+    expect(tail.body).toEqual({ status: "succeeded", result: { kind: "not-running" } });
+
+    const terminals = await invoke(7, "terminal_sessions", {});
+    expect(terminals.body).toEqual({ status: "succeeded", result: { kind: "no-terminal" } });
+
+    const unknown = await invoke(8, "volume_landed", {});
+    expect(unknown.body).toEqual({
+      status: "succeeded",
+      result: {
+        kind: "failure",
+        message: "tool execution is handled by the client harness",
+        isError: true,
+      },
+    });
   });
 });
 
